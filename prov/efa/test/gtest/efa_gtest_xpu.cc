@@ -202,6 +202,7 @@ class EfaXpuExportTest : public Test
 	StrictMock<MockEfa> mock_efa;
 	struct fi_xpu_attr xpu_attr = {};
 	struct fid_xpu_ctx *xpu_ctx = nullptr;
+	struct fid_cntr *cntr = nullptr;
 	/* Stand-ins for the QP's rings and doorbells, which are BAR MMIO. */
 	std::vector<uint8_t> sq_ring;
 	std::vector<uint8_t> rq_ring;
@@ -227,12 +228,20 @@ class EfaXpuExportTest : public Test
 	{
 		MockEfa::set(nullptr);
 
+		/* A counter is still bound to the endpoint, so the endpoint has
+		 * to go first. */
 		if (resource.ep) {
 			EXPECT_EQ(fi_close(&resource.ep->fid), 0);
 			resource.ep = nullptr;
 		}
-		/* The context holds a reference on the domain, so it must
-		 * close before the domain. */
+		if (cntr) {
+			EXPECT_EQ(fi_close(&cntr->fid), 0);
+			cntr = nullptr;
+		}
+		/* Closing the CQ and counter releases the state installed on
+		 * them through the context's memory ops, so the context must
+		 * outlive them; the context holds a reference on the domain, so
+		 * it must close before the domain. */
 		if (resource.cq) {
 			EXPECT_EQ(fi_close(&resource.cq->fid), 0);
 			resource.cq = nullptr;
@@ -561,7 +570,63 @@ TEST_F(EfaXpuExportTest, endpoint2_rejects_unsupported_flags)
 
 TEST_F(EfaXpuExportTest, export_rejects_null_handle)
 {
+	struct fi_cntr_attr cntr_attr = {};
+
 	EXPECT_EQ(fi_ep_export_xpu(resource.ep, 0, nullptr), -FI_EINVAL);
+
+	ASSERT_EQ(fi_cntr_open(resource.domain, &cntr_attr, &cntr, NULL), 0);
+	EXPECT_EQ(fi_cntr_export_xpu(cntr, 0, nullptr), -FI_EINVAL);
+}
+
+/* A counter opened without FI_XPU has no device-side value to export. */
+TEST_F(EfaXpuExportTest, export_without_xpu_state_returns_enodata)
+{
+	struct fi_cntr_attr cntr_attr = {};
+	struct fid_xpu_cntr xpu_cntr = {};
+
+	ASSERT_EQ(fi_cntr_open(resource.domain, &cntr_attr, &cntr, NULL), 0);
+	EXPECT_EQ(fi_cntr_export_xpu(cntr, 0, &xpu_cntr), -FI_ENODATA);
+	EXPECT_EQ(xpu_cntr.fid.prov_ctx, 0u);
+
+	EXPECT_TRUE(g_xpu.live.empty());
+}
+
+TEST_F(EfaXpuExportTest, cntr_export_publishes_counter_pointers)
+{
+	struct fi_cntr_attr cntr_attr = {};
+	struct fid_xpu_cntr xpu_cntr = {};
+	struct efa_xpu_cntr *dev_cntr;
+	void *value_dev, *err_dev;
+
+	value_dev = xpu_test_device_alloc(sizeof(uint64_t));
+	err_dev = xpu_test_device_alloc(sizeof(uint64_t));
+	ASSERT_NE(value_dev, nullptr);
+	ASSERT_NE(err_dev, nullptr);
+
+	ASSERT_EQ(fi_cntr_open(resource.domain, &cntr_attr, &cntr, NULL), 0);
+	ASSERT_EQ(efa_test_xpu_install_cntr_state(cntr, xpu_ctx, value_dev,
+						  err_dev),
+		  0);
+
+	ASSERT_EQ(fi_cntr_export_xpu(cntr, 0, &xpu_cntr), 0);
+
+	EXPECT_EQ(xpu_cntr.fid.fclass, (uint32_t) FI_CLASS_CNTR);
+	EXPECT_EQ(xpu_cntr.fid.prov_id, (uint32_t) FI_XPU_PROV_EFA);
+	ASSERT_NE(xpu_cntr.fid.prov_ctx, 0u);
+
+	dev_cntr = (struct efa_xpu_cntr *) (uintptr_t) xpu_cntr.fid.prov_ctx;
+	EXPECT_EQ(dev_cntr->version, fi_version());
+	EXPECT_EQ((void *) dev_cntr->value, value_dev);
+	EXPECT_EQ((void *) dev_cntr->err_value, err_dev);
+
+	/* Exported once: a second call hands back the same handle. */
+	struct fid_xpu_cntr again = {};
+	unsigned allocs = g_xpu.alloc_calls;
+
+	ASSERT_EQ(fi_cntr_export_xpu(cntr, 0, &again), 0);
+	EXPECT_EQ(again.fid.prov_ctx, xpu_cntr.fid.prov_ctx);
+	EXPECT_EQ(g_xpu.alloc_calls, allocs);
+	EXPECT_EQ(g_xpu.free_calls, 0u);
 }
 
 /*

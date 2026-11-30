@@ -60,6 +60,18 @@ int efa_test_xpu_fill_wq_attrs(void *sq_attr, void *rq_attr,
 			       const struct efa_test_xpu_wq_geometry *sq,
 			       const struct efa_test_xpu_wq_geometry *rq);
 
+/**
+ * @brief Attach XPU state to an open counter, as efa_cntr_open() does for a
+ * counter opened with FI_XPU, but with caller-provided value buffers. Lets a
+ * test reach fi_cntr_export_xpu() without the device memory allocation the
+ * real open performs, which needs an XPU runtime. The state takes ownership of
+ * both buffers: closing the counter releases them through the XPU context's
+ * memory ops.
+ */
+int efa_test_xpu_install_cntr_state(struct fid_cntr *cntr,
+				    struct fid_xpu_ctx *ctx, void *value_dev,
+				    void *err_dev);
+
 #ifdef __cplusplus
 }
 #endif

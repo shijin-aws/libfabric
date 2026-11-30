@@ -10,6 +10,7 @@
 #include "efa.h"
 #include "efa_domain.h"
 #include "efa_base_ep.h"
+#include "efa_cntr.h"
 #include "efa_av.h"
 #include "efa_mr.h"
 #include "efa_xpu.h"
@@ -29,9 +30,9 @@
  * drops out.
  */
 /*
- * What the context can do: export endpoints where the build has the direct
- * data path they are driven through, and nothing otherwise. The sizes are of
- * the forms fi_av_lookup2() and fi_mr_get_xpu_desc() return.
+ * What the context can do: export endpoints and counters where the build has
+ * the direct data path they are driven through, and nothing otherwise. The
+ * sizes are of the forms fi_av_lookup2() and fi_mr_get_xpu_desc() return.
  */
 static int efa_xpu_ctx_query(struct fid_xpu_ctx *ctx,
 			     struct fi_xpu_ctx_attr *attr)
@@ -40,7 +41,7 @@ static int efa_xpu_ctx_query(struct fid_xpu_ctx *ctx,
 		return -FI_EINVAL;
 
 #if HAVE_EFA_DATA_PATH_DIRECT
-	attr->caps = FI_XPU_CAP_EP;
+	attr->caps = FI_XPU_CAP_EP | FI_XPU_CAP_CNTR;
 #else
 	attr->caps = 0;
 #endif
@@ -319,6 +320,33 @@ static void xpu_put_fd(struct efa_xpu_ctx *xctx, int fd)
 			 "Failed to release dmabuf fd %d: %d\n", fd, ret);
 }
 
+/*
+ * A counter's device memory is allocated where the counter is opened, not
+ * here, because the NIC wants its dmabuf fd at creation time. It still has to
+ * come from - and go back to - whichever side owns the XPU context memory, so
+ * that path reaches the same helpers through here.
+ */
+int efa_xpu_mem_alloc(struct fid_xpu_ctx *ctx, uint64_t size,
+		      uint64_t alignment, uint64_t flags, void **addr, int *fd,
+		      uint64_t *offset)
+{
+	return xpu_alloc(container_of(ctx, struct efa_xpu_ctx, ctx), size,
+			 alignment, flags, addr, fd, offset);
+}
+
+void efa_xpu_mem_free(struct fid_xpu_ctx *ctx, void *addr)
+{
+	xpu_free(container_of(ctx, struct efa_xpu_ctx, ctx), addr);
+}
+
+void efa_xpu_mem_put_fd(struct fid_xpu_ctx *ctx, int fd)
+{
+	if (fd < 0)
+		return;
+
+	xpu_put_fd(container_of(ctx, struct efa_xpu_ctx, ctx), fd);
+}
+
 /* ----------------------------------------------------------------
  * State lifecycle
  * ---------------------------------------------------------------- */
@@ -326,6 +354,18 @@ static void xpu_put_fd(struct efa_xpu_ctx *xctx, int fd)
 struct efa_xpu_ep_state *efa_xpu_ep_state_create(struct fid_xpu_ctx *ctx)
 {
 	struct efa_xpu_ep_state *state;
+
+	state = calloc(1, sizeof(*state));
+	if (!state)
+		return NULL;
+
+	state->xpu_ctx = ctx;
+	return state;
+}
+
+struct efa_xpu_cntr_state *efa_xpu_cntr_state_create(struct fid_xpu_ctx *ctx)
+{
+	struct efa_xpu_cntr_state *state;
 
 	state = calloc(1, sizeof(*state));
 	if (!state)
@@ -362,6 +402,26 @@ void efa_xpu_ep_detach(struct efa_base_ep *base_ep)
 
 	base_ep->xpu_state = NULL;
 	efa_xpu_ep_state_destroy(state);
+}
+
+void efa_xpu_cntr_state_destroy(struct efa_xpu_cntr_state *state)
+{
+	struct efa_xpu_ctx *xctx;
+
+	if (!state)
+		return;
+
+	xctx = container_of(state->xpu_ctx, struct efa_xpu_ctx, ctx);
+
+	if (state->dev_cntr)
+		xpu_free(xctx, state->dev_cntr);
+
+	if (state->cntr_alloc_addr)
+		xpu_free(xctx, state->cntr_alloc_addr);
+	if (state->cntr_err_alloc_addr)
+		xpu_free(xctx, state->cntr_err_alloc_addr);
+
+	free(state);
 }
 
 /* ----------------------------------------------------------------
@@ -601,12 +661,119 @@ err_destroy_state:
 #endif
 }
 
+/* ----------------------------------------------------------------
+ * Counter export
+ * ---------------------------------------------------------------- */
+
+int efa_cntr_export_xpu(struct fid_cntr *cntr, uint64_t flags,
+			struct fid_xpu_cntr *xpu_cntr)
+{
+	struct efa_cntr *efa_cntr;
+	struct efa_xpu_ctx *xctx;
+	struct efa_xpu_cntr *dev_cntr;
+	struct fid_xpu_ctx *fid_ctx;
+	void *dev_buf = NULL;
+	int ret;
+
+	if (!cntr || !xpu_cntr)
+		return -FI_EINVAL;
+
+	efa_cntr = container_of(cntr, struct efa_cntr,
+				util_cntr.cntr_fid);
+
+	if (!efa_cntr->xpu_state || !efa_cntr->xpu_state->cntr_value_dev)
+		return -FI_ENODATA;
+	fid_ctx = efa_cntr->xpu_state->xpu_ctx;
+	if (!fid_ctx)
+		return -FI_EINVAL;
+
+	xctx = container_of(fid_ctx, struct efa_xpu_ctx, ctx);
+
+	/*
+	 * A counter is exported once: a later call hands back the same handle,
+	 * which a kernel may already be reading.
+	 */
+	if (efa_cntr->xpu_state->dev_cntr) {
+		xpu_cntr->fid.fclass = FI_CLASS_CNTR;
+		xpu_cntr->fid.prov_id = FI_XPU_PROV_EFA;
+		xpu_cntr->fid.prov_ctx =
+			(uint64_t) (uintptr_t) efa_cntr->xpu_state->dev_cntr;
+		return FI_SUCCESS;
+	}
+
+	{
+		struct efa_xpu_cntr h_cntr = {0};
+
+		/*
+		 * Allocate the device-side counter descriptor. Plain device
+		 * memory: only the counter values it points at, which the NIC
+		 * writes, were allocated as dmabufs.
+		 */
+		ret = xpu_alloc(xctx, sizeof(struct efa_xpu_cntr), 64, 0,
+				&dev_buf, NULL, NULL);
+		if (ret)
+			return ret;
+		efa_cntr->xpu_state->dev_cntr = dev_buf;
+		dev_cntr = (struct efa_xpu_cntr *)dev_buf;
+
+		/*
+		 * Build the descriptor on the host. The counter values live in
+		 * the device-resident buffers allocated at open time (EFADV
+		 * external DMABUF); the NIC writes them and the XPU kernel reads
+		 * them directly.
+		 */
+		h_cntr.version = fi_version();
+		h_cntr.value = (volatile uint64_t *)
+			efa_cntr->xpu_state->cntr_value_dev;
+		h_cntr.err_value = (volatile uint64_t *)
+			efa_cntr->xpu_state->cntr_err_dev;
+
+		ret = ofi_copy_to_hmem(xctx->attr.iface, xctx->attr.device,
+				       dev_cntr, &h_cntr, sizeof(h_cntr));
+		if (ret) {
+			EFA_WARN(FI_LOG_CNTR,
+				 "ofi_copy_to_hmem failed for XPU cntr: %d\n",
+				 ret);
+			xpu_free(xctx, dev_buf);
+			efa_cntr->xpu_state->dev_cntr = NULL;
+			return ret;
+		}
+
+		xpu_cntr->fid.fclass = FI_CLASS_CNTR;
+		xpu_cntr->fid.prov_id = FI_XPU_PROV_EFA;
+		xpu_cntr->fid.prov_ctx = (uint64_t)(uintptr_t)dev_cntr;
+
+		return FI_SUCCESS;
+	}
+}
+
 #else /* !HAVE_EFA_DATA_PATH_DIRECT */
 
 int efa_ep_export_xpu(struct fid_ep *ep, uint64_t flags,
 		      struct fid_xpu_ep *xpu_ep)
 {
 	return -FI_EOPNOTSUPP;
+}
+
+int efa_cntr_export_xpu(struct fid_cntr *cntr, uint64_t flags,
+			struct fid_xpu_cntr *xpu_cntr)
+{
+	return -FI_EOPNOTSUPP;
+}
+
+int efa_xpu_mem_alloc(struct fid_xpu_ctx *ctx, uint64_t size,
+		      uint64_t alignment, uint64_t flags, void **addr, int *fd,
+		      uint64_t *offset)
+{
+	return -FI_EOPNOTSUPP;
+}
+
+void efa_xpu_mem_free(struct fid_xpu_ctx *ctx, void *addr)
+{
+}
+
+void efa_xpu_mem_put_fd(struct fid_xpu_ctx *ctx, int fd)
+{
 }
 
 /*
@@ -618,6 +785,11 @@ struct efa_xpu_ep_state *efa_xpu_ep_state_create(struct fid_xpu_ctx *ctx)
 	return NULL;
 }
 
+struct efa_xpu_cntr_state *efa_xpu_cntr_state_create(struct fid_xpu_ctx *ctx)
+{
+	return NULL;
+}
+
 void efa_xpu_ep_state_destroy(struct efa_xpu_ep_state *state)
 {
 }
@@ -625,6 +797,10 @@ void efa_xpu_ep_state_destroy(struct efa_xpu_ep_state *state)
 void efa_xpu_ep_detach(struct efa_base_ep *base_ep)
 {
 	base_ep->xpu_state = NULL;
+}
+
+void efa_xpu_cntr_state_destroy(struct efa_xpu_cntr_state *state)
+{
 }
 
 #endif /* HAVE_EFA_DATA_PATH_DIRECT */

@@ -33,6 +33,17 @@ struct efa_xpu_ep_state {
 	size_t imported_cnt;
 };
 
+/* Per-counter XPU state */
+struct efa_xpu_cntr_state {
+	struct fid_xpu_ctx *xpu_ctx;
+	void *cntr_value_dev;
+	void *cntr_err_dev;
+	void *cntr_alloc_addr;
+	void *cntr_err_alloc_addr;
+	/* Device-side descriptor handed out by fi_cntr_export_xpu() */
+	void *dev_cntr;
+};
+
 /*
  * An XPU context: the accelerator the application named, and the memory
  * callbacks it supplied, for the objects of one efa-direct domain.
@@ -49,14 +60,16 @@ struct efa_xpu_ctx {
 /*
  * Export implementations.
  *
- * The caller allocates the (fixed-size) struct fid_xpu_ep and passes a
- * pointer to it. The provider fills fclass/prov_id/prov_ctx. prov_ctx is set
- * to the device-accessible address of the full provider-specific state
- * (struct efa_xpu_ep, allocated via the XPU memory ops), which the device-side
- * functions use to locate all resources for the object.
+ * The caller allocates the (fixed-size) struct fid_xpu_ep or fid_xpu_cntr and
+ * passes a pointer to it. The provider fills fclass/prov_id/prov_ctx. prov_ctx
+ * is set to the device-accessible address of the full provider-specific state
+ * (struct efa_xpu_ep or efa_xpu_cntr, allocated via the XPU memory ops), which
+ * the device-side functions use to locate all resources for the object.
  */
 int efa_ep_export_xpu(struct fid_ep *ep, uint64_t flags,
                       struct fid_xpu_ep *xpu_ep);
+int efa_cntr_export_xpu(struct fid_cntr *cntr, uint64_t flags,
+                        struct fid_xpu_cntr *xpu_cntr);
 
 /* Domain op: create XPU context */
 int efa_xpu_ctx_open(struct fid_domain *domain, struct fi_xpu_attr *attr,
@@ -68,9 +81,17 @@ int efa_xpu_ctx_open(struct fid_domain *domain, struct fi_xpu_attr *attr,
  * mappings of an endpoint's hardware queues, and the device buffers the NIC
  * writes completions and counter values into.
  */
+int efa_xpu_mem_alloc(struct fid_xpu_ctx *ctx, uint64_t size,
+		      uint64_t alignment, uint64_t flags, void **addr, int *fd,
+		      uint64_t *offset);
+void efa_xpu_mem_free(struct fid_xpu_ctx *ctx, void *addr);
+void efa_xpu_mem_put_fd(struct fid_xpu_ctx *ctx, int fd);
+
 struct efa_xpu_ep_state *efa_xpu_ep_state_create(struct fid_xpu_ctx *ctx);
+struct efa_xpu_cntr_state *efa_xpu_cntr_state_create(struct fid_xpu_ctx *ctx);
 void efa_xpu_ep_state_destroy(struct efa_xpu_ep_state *state);
 void efa_xpu_ep_detach(struct efa_base_ep *base_ep);
+void efa_xpu_cntr_state_destroy(struct efa_xpu_cntr_state *state);
 
 /**
  * @brief The EFA XPU context @ctx names, if it is one of @domain's.

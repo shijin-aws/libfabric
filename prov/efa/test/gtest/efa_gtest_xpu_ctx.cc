@@ -56,7 +56,7 @@ TEST_F(EfaXpuCtxTest, opens_queries_and_closes_on_efa_direct)
 	ASSERT_EQ(fi_xpu_ctx_query(ctx, &ctx_attr), 0);
 	/* The objects a context exports, where the build has the direct data path. */
 #if HAVE_EFA_DATA_PATH_DIRECT
-	EXPECT_EQ(ctx_attr.caps, (uint64_t) FI_XPU_CAP_EP);
+	EXPECT_EQ(ctx_attr.caps, (uint64_t) (FI_XPU_CAP_EP | FI_XPU_CAP_CNTR));
 #else
 	EXPECT_EQ(ctx_attr.caps, 0u);
 #endif
