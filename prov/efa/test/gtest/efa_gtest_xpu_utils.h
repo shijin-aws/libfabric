@@ -25,6 +25,12 @@ extern "C" {
 int efa_test_xpu_device_support(void);
 
 /**
+ * @brief Whether an FI_XPU counter can open: a build with hardware counters
+ * and FI_EFA_USE_HW_CNTR on.
+ */
+int efa_test_xpu_cntr_support(void);
+
+/**
  * @brief Set efa_env.use_data_path_direct and return its previous value. FI_XPU
  * is only offered when the direct data path is on, and efa_env is not reachable
  * from C++.
