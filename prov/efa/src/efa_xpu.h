@@ -22,6 +22,13 @@ struct efa_domain;
  */
 #define EFA_XPU_EP_MAX_IMPORTS 4
 
+/* An XPU endpoint's queues, the index of its per-queue state */
+enum {
+	EFA_XPU_SQ_DONE,
+	EFA_XPU_RQ_DONE,
+	EFA_XPU_DONE_CNT,
+};
+
 /*
  * Per-endpoint XPU state. Holds what fi_ep_export_xpu() obtained from the XPU
  * so that closing the endpoint gives it back.
@@ -32,6 +39,11 @@ struct efa_xpu_ep_state {
 	/* Host addresses of the queue regions mapped for the device. */
 	void *imported[EFA_XPU_EP_MAX_IMPORTS];
 	size_t imported_cnt;
+
+	/* The context tables (see efa_xpu_ep_ctx_setup()), host pages mapped
+	 * for the device. */
+	void *ctx_host[EFA_XPU_DONE_CNT];
+	struct efa_cq *ctx_host_cq[EFA_XPU_DONE_CNT];	/* polls ctx_host */
 };
 
 /*

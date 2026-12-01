@@ -343,15 +343,158 @@ void efa_xpu_ep_state_destroy(struct efa_xpu_ep_state *state)
 	if (state->dev_ep)
 		efa_xpu_free(xctx, state->dev_ep);
 
+	for (i = 0; i < EFA_XPU_DONE_CNT; i++) {
+		if (state->ctx_host[i]) {
+			efa_xpu_unimport(xctx, state->ctx_host[i]);
+			free(state->ctx_host[i]);
+		}
+	}
+
 	free(state);
 }
 
-/* Release what the endpoint's export took from the XPU. */
+/*
+ * Take or drop the ep_list_lock of each distinct CQ in @cq. A host CQ read
+ * runs under these, so holding them hides half set up or torn down XPU state
+ * from it. Taken from the CQs, not the endpoint: its util_ep has already let
+ * go of them by the time close detaches it.
+ */
+static void efa_xpu_lock_cqs(struct efa_cq **cq, bool lock)
+	/* No lock analysis: clang cannot reason about conditional locking. */
+	OFI_TSA_NO_ANALYSIS
+{
+	int i;
+
+	for (i = 0; i < EFA_XPU_DONE_CNT; i++) {
+		if (!cq[i] || (i && cq[i] == cq[0]))
+			continue;
+		if (lock)
+			ofi_genlock_lock(&cq[i]->util_cq.ep_list_lock);
+		else
+			ofi_genlock_unlock(&cq[i]->util_cq.ep_list_lock);
+	}
+}
+
+/*
+ * Point the host poll of the QP's @queue at a context table, or at none.
+ * Under @cq's lock, which the host poll holds.
+ */
+static void efa_xpu_qp_set_ctx(struct efa_base_ep *base_ep, struct efa_cq *cq,
+			       int queue, const uint64_t *ctx)
+{
+	struct efa_data_path_direct_qp *dqp = &base_ep->qp->data_path_direct_qp;
+	struct efa_cq *lock[EFA_XPU_DONE_CNT] = { cq, NULL };
+	const uint64_t **slot = queue == EFA_XPU_SQ_DONE ?
+				&dqp->sq_xpu_ctx : &dqp->rq_xpu_ctx;
+
+	efa_xpu_lock_cqs(lock, true);
+	*slot = ctx;
+	base_ep->qp->xpu_ctx = dqp->sq_xpu_ctx || dqp->rq_xpu_ctx;
+	efa_xpu_lock_cqs(lock, false);
+}
+
+/*
+ * The CQ a queue reports to: the one bound for its direction, else the other,
+ * as efa_base_ep_create_and_enable_qp() created the QP. fi_enable() ensures
+ * every queue of an enabled endpoint has one.
+ */
+static struct util_cq *efa_xpu_queue_cq(struct efa_base_ep *base_ep, int queue)
+{
+	struct util_cq *tx = base_ep->util_ep.tx_cq;
+	struct util_cq *rx = base_ep->util_ep.rx_cq;
+
+	if (queue == EFA_XPU_SQ_DONE)
+		return tx ? tx : rx;
+	return rx ? rx : tx;
+}
+
+/*
+ * Give the queues whose descriptors cannot carry the context a context table:
+ * always the RQ (16-bit request ID), and the SQ when !@sq_req_id_64. A post
+ * stores the context at its slot and puts the slot in the request ID; the
+ * completion takes it back out. One 8-byte entry per ring slot; the 16-bit
+ * request ID limits the ring to 64Ki entries.
+ *
+ * The table is a host page mapped for the device, where the host CQ read
+ * finds it (device stores are posted PCIe writes, coherent for the host poll).
+ * Completions can return out of order, so a poster also checks a per-slot
+ * count of consumed completions before reusing an entry
+ * (efa_xpu_wq_slot_free()).
+ */
+static int efa_xpu_ep_ctx_setup(struct efa_xpu_ctx *xctx,
+				struct efa_base_ep *base_ep,
+				struct efa_xpu_ep_state *state,
+				struct efa_xpu_ep *h_ep, bool sq_req_id_64)
+{
+	struct util_cq *ucq[EFA_XPU_DONE_CNT] = {
+		efa_xpu_queue_cq(base_ep, EFA_XPU_SQ_DONE),
+		efa_xpu_queue_cq(base_ep, EFA_XPU_RQ_DONE),
+	};
+	struct efa_xpu_wq *wq[EFA_XPU_DONE_CNT] = { &h_ep->sq, &h_ep->rq };
+	bool need[EFA_XPU_DONE_CNT] = { !sq_req_id_64, h_ep->rq.buf != NULL };
+	size_t page = ofi_get_page_size();
+	int i, ret;
+
+	for (i = 0; i < EFA_XPU_DONE_CNT; i++) {
+		uint32_t entries = wq[i]->queue_mask + 1;
+		size_t size = (size_t) entries * sizeof(uint64_t);
+		struct efa_cq *cq;
+		void *dev = NULL;
+
+		if (!need[i] || !ucq[i])
+			continue;
+
+		if (entries > (1u << 16)) {
+			EFA_WARN(FI_LOG_EP_CTRL,
+				 "XPU queue %d of %u entries is too deep for a "
+				 "16-bit request ID to name its slots\n", i,
+				 entries);
+			return -FI_EOPNOTSUPP;
+		}
+
+		cq = container_of(ucq[i], struct efa_cq, util_cq);
+		size = ofi_get_aligned_size(size, page);
+		ret = ofi_memalign(&state->ctx_host[i], page, size);
+		if (ret)
+			return -FI_ENOMEM;
+		memset(state->ctx_host[i], 0, size);
+		ret = efa_xpu_import(xctx, state->ctx_host[i], size,
+				     FI_XPU_IMPORT_DEVICEMAP, &dev);
+		if (ret) {
+			free(state->ctx_host[i]);
+			state->ctx_host[i] = NULL;
+			return ret;
+		}
+		state->ctx_host_cq[i] = cq;
+		efa_xpu_qp_set_ctx(base_ep, cq, i, state->ctx_host[i]);
+		wq[i]->ctx = dev;
+	}
+
+	return 0;
+}
+
+/*
+ * Release the endpoint's XPU state, first taking it out of reach of a host CQ
+ * read that may be using it.
+ */
 void efa_xpu_ep_detach(struct efa_base_ep *base_ep)
 {
 	struct efa_xpu_ep_state *state = base_ep->xpu_state;
+	int i;
+
+	if (!state)
+		return;
 
 	base_ep->xpu_state = NULL;
+
+	/* Take the context tables out of the host poll's reach before they are
+	 * freed. */
+	for (i = 0; i < EFA_XPU_DONE_CNT; i++) {
+		if (state->ctx_host[i] && base_ep->qp)
+			efa_xpu_qp_set_ctx(base_ep, state->ctx_host_cq[i], i,
+					   NULL);
+	}
+
 	efa_xpu_ep_state_destroy(state);
 }
 
@@ -407,6 +550,7 @@ int efa_ep_export_xpu(struct fid_ep *ep, uint64_t flags,
 		struct efadv_wq_attr qp_sq_attr = {0};
 		struct efadv_wq_attr qp_rq_attr = {0};
 		struct efa_xpu_ep h_ep = {0};
+		bool sq_req_id_64;
 
 		if (!base_ep->qp || !base_ep->qp->ibv_qp)
 			return -FI_EINVAL;
@@ -431,6 +575,20 @@ int efa_ep_export_xpu(struct fid_ep *ep, uint64_t flags,
 				 "efadv_query_qp_wqs failed: %d\n", ret);
 			return (ret == EOPNOTSUPP) ? -FI_EOPNOTSUPP : -FI_EINVAL;
 		}
+
+		/*
+		 * With 64-bit SQ request IDs (device support and
+		 * FI_EFA_USE_SQ_REQ_ID_64_BIT, which the host path also
+		 * follows), a device WQE carries the context in its request ID.
+		 * Otherwise the 16-bit ID carries the SQ slot and the context
+		 * goes in a context table (efa_xpu_ep_ctx_setup()).
+		 */
+#if HAVE_EFADV_WQ_ATTR_CAPS
+		sq_req_id_64 = (qp_sq_attr.caps & EFADV_WQ_CAPS_64_BIT_REQ_ID) &&
+			       efa_env.use_sq_req_id_64_bit;
+#else
+		sq_req_id_64 = false;
+#endif
 
 		state = efa_xpu_ep_state_create(fid_ctx);
 		if (!state)
@@ -463,6 +621,14 @@ int efa_ep_export_xpu(struct fid_ep *ep, uint64_t flags,
 		h_ep.sq.released = 0;
 		h_ep.sq.db_rung = 0;
 		h_ep.sq.init_phase = 0;
+		/*
+		 * A 16-bit request ID carries the QP generation above the slot
+		 * bits, so a host CQ read can drop completions of an earlier QP
+		 * with the same number
+		 * (efa_data_path_direct_is_valid_wrid_qp_gen()).
+		 */
+		h_ep.sq.shifted_gen =
+			base_ep->qp->data_path_direct_qp.sq.wq.shifted_gen;
 
 		/* RQ geometry */
 		if (qp_rq_attr.num_entries) {
@@ -475,6 +641,8 @@ int efa_ep_export_xpu(struct fid_ep *ep, uint64_t flags,
 			h_ep.rq.released = 0;
 			h_ep.rq.db_rung = 0;
 			h_ep.rq.init_phase = 0;
+			h_ep.rq.shifted_gen =
+				base_ep->qp->data_path_direct_qp.rq.wq.shifted_gen;
 		}
 
 		/*
@@ -556,6 +724,11 @@ int efa_ep_export_xpu(struct fid_ep *ep, uint64_t flags,
 			h_ep.rq.db = (uint32_t *) rq_db_dev;
 		}
 
+		ret = efa_xpu_ep_ctx_setup(xctx, base_ep, state, &h_ep,
+					   sq_req_id_64);
+		if (ret)
+			goto err_destroy_state;
+
 		/* Transfer the fully-populated host struct to device memory. */
 		ret = ofi_copy_to_hmem(xctx->attr.iface, xctx->attr.device,
 				       dev_ep, &h_ep, sizeof(h_ep));
@@ -576,7 +749,10 @@ int efa_ep_export_xpu(struct fid_ep *ep, uint64_t flags,
 		return FI_SUCCESS;
 
 err_destroy_state:
-		efa_xpu_ep_state_destroy(state);
+		/* Detach rather than destroy: a host CQ read may already be
+		 * using the state through the endpoint's CQs. */
+		base_ep->xpu_state = state;
+		efa_xpu_ep_detach(base_ep);
 		return ret;
 	}
 #else

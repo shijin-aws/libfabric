@@ -62,6 +62,12 @@ struct efa_qp {
 	bool unsolicited_write_recv_enabled;
 	/* shared fast path fields */
 	bool data_path_direct_enabled;
+	/*
+	 * An XPU kernel posts to a queue of this QP with a context table, so the
+	 * host poll takes the context from data_path_direct_qp.sq_xpu_ctx or
+	 * rq_xpu_ctx. Shares the line the poll reads base_ep from.
+	 */
+	bool xpu_ctx;
 	uint32_t qp_num;
 	struct ibv_qp *ibv_qp;
 	struct efa_base_ep *base_ep;
