@@ -1042,6 +1042,7 @@ int efa_cq_close(fid_t fid)
 
 	if (cq->err_buf)
 		free(cq->err_buf);
+	free(cq->xpu);
 
 	ofi_freealign(cq);
 

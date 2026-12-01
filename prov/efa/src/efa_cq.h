@@ -24,6 +24,8 @@ struct efa_ibv_cq {
 	bool data_path_direct_enabled;
 	bool poll_active;
 	bool unsolicited_write_recv_enabled;
+	/* XPU queues publish done cursors here (efa_cq_xpu_note_cqe()) */
+	bool xpu_publish;
 #if HAVE_EFA_DATA_PATH_DIRECT
 	struct efa_data_path_direct_cq data_path_direct;
 #endif
@@ -36,6 +38,12 @@ struct efa_ibv_cq {
 struct efa_ibv_cq_poll_list_entry {
 	struct dlist_entry	entry;
 	struct efa_ibv_cq	*cq;
+};
+
+/* State of a CQ that XPU queues publish their done cursors through */
+struct efa_cq_xpu {
+	/* Queues publishing through the CQ. Changed under ep_list_lock. */
+	int publishers;
 };
 
 struct efa_cq {
@@ -57,6 +65,8 @@ struct efa_cq {
 	ofi_atomic32_t			nevents;
 	enum fi_wait_obj		wait_obj;
 	enum fi_cq_wait_cond	wait_cond;
+	/* Set when an XPU queue first publishes here; freed at close */
+	struct efa_cq_xpu		*xpu;
 };
 
 extern struct fi_ops_cq efa_cq_ops;

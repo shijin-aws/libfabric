@@ -40,6 +40,26 @@ struct efa_xpu_ep_state {
 	void *imported[EFA_XPU_EP_MAX_IMPORTS];
 	size_t imported_cnt;
 
+	/*
+	 * Done cursors: per queue, how many descriptors have had their
+	 * completions consumed by a host CQ read, in device memory registered
+	 * for host stores or else a host page mapped for the device.
+	 */
+	struct efa_cq *done_cq[EFA_XPU_DONE_CNT];	/* NULL: not published */
+	void *done_dev;					/* device address */
+	void *done_host;				/* mapped host memory */
+	uint64_t done_handle;				/* registration */
+	bool done_registered;
+
+	/*
+	 * Per-slot completion counts of queues with a context table
+	 * (efa_xpu_wq_slot_free()), in the done cursors' memory at slot_off;
+	 * slot_cnt is the host copy.
+	 */
+	uint32_t *slot_cnt[EFA_XPU_DONE_CNT];		/* host copy */
+	size_t slot_off[EFA_XPU_DONE_CNT];		/* in done_dev */
+	uint32_t slot_mask[EFA_XPU_DONE_CNT];
+
 	/* The context tables (see efa_xpu_ep_ctx_setup()), host pages mapped
 	 * for the device. */
 	void *ctx_host[EFA_XPU_DONE_CNT];
