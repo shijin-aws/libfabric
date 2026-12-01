@@ -364,6 +364,95 @@ void efa_xpu_ep_state_destroy(struct efa_xpu_ep_state *state)
 }
 
 /*
+ * Publish the host copy @val of the done-memory word at byte offset @off,
+ * via the device-memory registration or the mapped host page. Called with
+ * the CQ's ep_list_lock held, so two readers never advance a host copy.
+ */
+static void efa_xpu_publish(struct efa_xpu_ep_state *state, size_t off,
+			    const uint32_t *val, size_t cnt)
+{
+	struct efa_xpu_ctx *xctx = container_of(state->xpu_ctx,
+						struct efa_xpu_ctx, ctx);
+	size_t i;
+	int ret;
+
+	if (state->done_host) {
+		for (i = 0; i < cnt; i++)
+			__atomic_store_n((uint32_t *) ((char *) state->done_host +
+						       off) + i,
+					 val[i], __ATOMIC_RELEASE);
+		return;
+	}
+
+	ret = ofi_hmem_dev_reg_copy_to_hmem(xctx->attr.iface,
+					    state->done_handle,
+					    (char *) state->done_dev + off,
+					    val, cnt * sizeof(uint32_t));
+	if (OFI_UNLIKELY(ret))
+		EFA_WARN(FI_LOG_CQ, "publishing an XPU done cursor failed: %d\n",
+			 ret);
+}
+
+/*
+ * Publish @queue's done cursor, which the CQ read now ending has advanced, and
+ * take it off the read's flush list (see efa_cq_xpu_flush()).
+ */
+void efa_xpu_ep_publish_done(struct efa_xpu_ep_state *state, int queue)
+{
+	int other = !queue;
+
+	/* Already published along with the other queue's cursor. */
+	if (!state->done_link[queue].listed)
+		return;
+	state->done_link[queue].listed = false;
+
+	/*
+	 * The two cursors are adjacent: if both queues report to this CQ,
+	 * one copy publishes both. Otherwise copy only this queue's word;
+	 * another CQ's read holds another lock, and copying its word could
+	 * publish a stale value.
+	 */
+	if (state->done_link[other].listed &&
+	    state->done_cq[other] == state->done_cq[queue]) {
+		state->done_link[other].listed = false;
+		efa_xpu_publish(state, 0, state->done, EFA_XPU_DONE_CNT);
+		return;
+	}
+
+	efa_xpu_publish(state, queue * sizeof(uint32_t), &state->done[queue],
+			1);
+}
+
+/*
+ * Count a CQE a host CQ read consumed against @queue (descriptor @req_id).
+ * The slot count, where the queue has a context table, is published at once:
+ * the context is already out of the table, so the slot may be reused. The
+ * done cursor goes on the CQ's flush list and is published once per read.
+ */
+void efa_xpu_ep_note_done(struct efa_xpu_ep_state *state, int queue,
+			  uint16_t req_id)
+{
+	if (!state->done_cq[queue])
+		return;
+
+	if (state->slot_cnt[queue]) {
+		uint32_t slot = req_id & state->slot_mask[queue];
+
+		state->slot_cnt[queue][slot]++;
+		efa_xpu_publish(state, state->slot_off[queue] +
+				slot * sizeof(uint32_t),
+				&state->slot_cnt[queue][slot], 1);
+	}
+
+	state->done[queue]++;
+	if (!state->done_link[queue].listed) {
+		state->done_link[queue].listed = true;
+		slist_insert_tail(&state->done_link[queue].entry,
+				  &state->done_cq[queue]->xpu->flush_list);
+	}
+}
+
+/*
  * Take or drop the ep_list_lock of each distinct CQ in @cq. A host CQ read
  * runs under these, so holding them hides half set up or torn down XPU state
  * from it. Taken from the CQs, not the endpoint: its util_ep has already let
@@ -623,10 +712,13 @@ static int efa_xpu_ep_done_setup(struct efa_xpu_ctx *xctx,
 			efa_xpu_lock_cqs(cq, false);
 			return -FI_ENOMEM;
 		}
+		slist_init(&cq[i]->xpu->flush_list);
 	}
 	for (i = 0; i < EFA_XPU_DONE_CNT; i++) {
 		if (!cq[i])
 			continue;
+		state->done_link[i].state = state;
+		state->done_link[i].queue = i;
 		state->done_cq[i] = cq[i];
 		cq[i]->xpu->publishers++;
 		cq[i]->ibv_cq.xpu_publish = true;
@@ -961,6 +1053,15 @@ void efa_xpu_ep_state_destroy(struct efa_xpu_ep_state *state)
 void efa_xpu_ep_detach(struct efa_base_ep *base_ep)
 {
 	base_ep->xpu_state = NULL;
+}
+
+void efa_xpu_ep_note_done(struct efa_xpu_ep_state *state, int queue,
+			  uint16_t req_id)
+{
+}
+
+void efa_xpu_ep_publish_done(struct efa_xpu_ep_state *state, int queue)
+{
 }
 
 #endif /* HAVE_EFA_DATA_PATH_DIRECT */

@@ -44,6 +44,13 @@ struct efa_ibv_cq_poll_list_entry {
 struct efa_cq_xpu {
 	/* Queues publishing through the CQ. Changed under ep_list_lock. */
 	int publishers;
+	/*
+	 * Queues whose done cursor the current read advanced, linked through
+	 * efa_xpu_ep_state::done_link and published when it ends
+	 * (efa_cq_xpu_flush()). Used only under ep_list_lock within one read;
+	 * empty between reads, so a closing endpoint is never on it.
+	 */
+	struct slist flush_list;
 };
 
 struct efa_cq {
@@ -73,6 +80,33 @@ extern struct fi_ops_cq efa_cq_ops;
 extern struct fi_ops_cq efa_cq_bypass_util_cq_ops;
 
 extern struct fi_ops efa_cq_fi_ops;
+
+void efa_cq_xpu_note_cqe_slow(struct efa_cq *cq, struct efa_ibv_cq *ibv_cq);
+void efa_cq_xpu_flush_slow(struct efa_cq *cq);
+
+/*
+ * Publish the done cursors this read advanced, once per queue rather than
+ * per CQE. Called before the read lets go of the CQ, so waiting posters see
+ * them promptly.
+ */
+static inline void efa_cq_xpu_flush(struct efa_cq *cq)
+{
+	if (OFI_UNLIKELY(cq->ibv_cq.xpu_publish) &&
+	    !slist_empty(&cq->xpu->flush_list))
+		efa_cq_xpu_flush_slow(cq);
+}
+
+/*
+ * Count the current CQE against the XPU endpoint queue it frees a slot in.
+ * Every consumed CQE counts, reported or not. Any other CQ pays one predictable
+ * branch on a flag in a cache line the read already touches.
+ */
+static inline void efa_cq_xpu_note_cqe(struct efa_cq *cq,
+				       struct efa_ibv_cq *ibv_cq)
+{
+	if (OFI_UNLIKELY(cq->ibv_cq.xpu_publish))
+		efa_cq_xpu_note_cqe_slow(cq, ibv_cq);
+}
 
 static inline void efa_cq_lock_ep_list(struct efa_base_ep *base_ep)
 	OFI_TSA_ACQUIRE(efa_cq_ep_list_lock_sym) 

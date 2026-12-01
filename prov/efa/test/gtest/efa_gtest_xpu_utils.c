@@ -100,3 +100,35 @@ const void *efa_test_xpu_qp_ctx(struct fid_ep *ep_fid, bool rq)
 	return NULL;
 #endif
 }
+
+void efa_test_xpu_ep_note_done(struct fid_ep *ep_fid, bool rq,
+			       uint16_t req_id)
+{
+	struct efa_base_ep *base_ep =
+		container_of(ep_fid, struct efa_base_ep, util_ep.ep_fid);
+
+	efa_xpu_ep_note_done(base_ep->xpu_state,
+			     rq ? EFA_XPU_RQ_DONE : EFA_XPU_SQ_DONE, req_id);
+}
+
+void efa_test_xpu_set_cur_cqe(struct fid_cq *cq_fid, uint16_t req_id)
+{
+#if HAVE_EFA_DATA_PATH_DIRECT
+	static struct efa_io_cdesc_common cqe;
+	struct efa_cq *cq = container_of(cq_fid, struct efa_cq, util_cq.cq_fid);
+
+	cqe.req_id = req_id;
+	cq->ibv_cq.data_path_direct.cur_cqe = &cqe;
+#else
+	(void) cq_fid;
+	(void) req_id;
+#endif
+}
+
+/* End a CQ read: publish the done cursors it advanced. */
+void efa_test_xpu_cq_flush(struct fid_cq *cq_fid)
+{
+	struct efa_cq *cq = container_of(cq_fid, struct efa_cq, util_cq.cq_fid);
+
+	efa_cq_xpu_flush(cq);
+}

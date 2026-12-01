@@ -5,6 +5,7 @@
 #define EFA_XPU_H
 
 #include <ofi_atom.h>
+#include <ofi_list.h>
 #include <rdma/fi_xpu.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -42,10 +43,19 @@ struct efa_xpu_ep_state {
 
 	/*
 	 * Done cursors: per queue, how many descriptors have had their
-	 * completions consumed by a host CQ read, in device memory registered
-	 * for host stores or else a host page mapped for the device.
+	 * completions consumed by a host CQ read (efa_xpu_ep_note_done()), in
+	 * device memory registered for host stores or else a host page mapped
+	 * for the device.
 	 */
 	struct efa_cq *done_cq[EFA_XPU_DONE_CNT];	/* NULL: not published */
+	/* Links of the queues on their CQ's flush list (efa_cq_xpu_flush()) */
+	struct efa_xpu_done_link {
+		struct slist_entry entry;
+		struct efa_xpu_ep_state *state;
+		int queue;
+		bool listed;
+	} done_link[EFA_XPU_DONE_CNT];
+	uint32_t done[EFA_XPU_DONE_CNT];		/* host copy */
 	void *done_dev;					/* device address */
 	void *done_host;				/* mapped host memory */
 	uint64_t done_handle;				/* registration */
@@ -114,6 +124,9 @@ void efa_xpu_put_fd(struct efa_xpu_ctx *xctx, int fd);
 struct efa_xpu_ep_state *efa_xpu_ep_state_create(struct fid_xpu_ctx *ctx);
 void efa_xpu_ep_state_destroy(struct efa_xpu_ep_state *state);
 void efa_xpu_ep_detach(struct efa_base_ep *base_ep);
+void efa_xpu_ep_note_done(struct efa_xpu_ep_state *state, int queue,
+			  uint16_t req_id);
+void efa_xpu_ep_publish_done(struct efa_xpu_ep_state *state, int queue);
 
 /**
  * @brief The EFA XPU context @ctx names, if it is one of @domain's.
