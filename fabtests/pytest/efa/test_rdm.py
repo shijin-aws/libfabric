@@ -321,6 +321,23 @@ def test_implicit_av(cmdline_args, unexpected_path, msg_size):
     efa_run_client_server_test(cmdline_args, test_cmd, "short",
                                "transmit_complete", "host_to_host", "all", fabric="efa")
 
+
+@pytest.mark.pr_ci
+@pytest.mark.functional
+@pytest.mark.serial
+def test_receiver_av_remove_reinsert_with_wildcard_recv(cmdline_args):
+    import os
+    binpath = cmdline_args.binpath or ""
+    if not os.path.exists(os.path.join(binpath, "fi_efa_implicit_av_test")):
+        pytest.skip("EFA AV test not found")
+
+    test_cmd = "fi_efa_implicit_av_test -R -c 1 -S 64"
+    efa_run_client_server_test(
+        cmdline_args, test_cmd, "short", "transmit_complete",
+        "host_to_host", "all", fabric="efa",
+        additional_env="FI_EFA_ENABLE_SHM_TRANSFER=0")
+
+
 @pytest.mark.pr_ci
 @pytest.mark.functional
 @pytest.mark.serial

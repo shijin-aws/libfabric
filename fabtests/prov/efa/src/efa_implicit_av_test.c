@@ -23,10 +23,13 @@ static struct fi_context2 *recv_ctx, *send_ctx;
 static struct fid_cq **server_txcqs, **server_rxcqs;
 static struct fid_av **server_avs;
 static fi_addr_t *remote_fiaddr;
+static char *remote_raw_addrs;
+static size_t remote_raw_addr_len;
 static int num_server_eps = 3;
 static bool directed_recv = false;
 static bool unexpected_path = false;
 static bool implicit_av = false;
+static bool receiver_av_reinsert = false;
 
 int get_one_comp(struct fid_cq *cq)
 {
@@ -76,6 +79,8 @@ static void free_res(void)
 	free(send_ctx);
 	free(recv_ctx);
 	free(remote_fiaddr);
+	free(remote_raw_addrs);
+	remote_raw_addrs = NULL;
 }
 
 static void free_server_res(void)
@@ -244,6 +249,101 @@ static int client_post_recv(void)
 	return ret;
 }
 
+static int client_wait_for_messages(void)
+{
+	int i, ret;
+
+	for (i = 0; i < num_server_eps; i++) {
+		ret = get_one_comp(rxcq);
+		if (ret) {
+			FT_PRINTERR("get_client_comp", ret);
+			return ret;
+		}
+	}
+
+	return FI_SUCCESS;
+}
+
+static int server_send_messages(void)
+{
+	int i, ret;
+
+	for (i = 0; i < num_server_eps; i++) {
+		ret = server_post_send(i);
+		if (ret) {
+			FT_PRINTERR("server_post_send", ret);
+			return ret;
+		}
+
+		ret = get_one_comp(server_txcqs[i]);
+		if (ret) {
+			FT_PRINTERR("get_server_comp", ret);
+			return ret;
+		}
+	}
+
+	return FI_SUCCESS;
+}
+
+static int client_save_remote_addrs(void)
+{
+	size_t addr_len;
+	int i, ret;
+
+	remote_raw_addr_len = fi->src_addrlen;
+	remote_raw_addrs = calloc(num_server_eps, remote_raw_addr_len);
+	if (!remote_raw_addrs)
+		return -FI_ENOMEM;
+
+	for (i = 0; i < num_server_eps; i++) {
+		addr_len = remote_raw_addr_len;
+		ret = fi_av_lookup(av, remote_fiaddr[i],
+				   remote_raw_addrs + i * remote_raw_addr_len,
+				   &addr_len);
+		if (ret) {
+			FT_PRINTERR("fi_av_lookup", ret);
+			return ret;
+		}
+		if (addr_len > remote_raw_addr_len)
+			return -FI_ETOOSMALL;
+	}
+
+	return FI_SUCCESS;
+}
+
+static int client_remove_remote_addrs(void)
+{
+	int i, ret;
+
+	for (i = 0; i < num_server_eps; i++) {
+		ret = fi_av_remove(av, &remote_fiaddr[i], 1, 0);
+		if (ret) {
+			FT_PRINTERR("fi_av_remove", ret);
+			return ret;
+		}
+		remote_fiaddr[i] = FI_ADDR_UNSPEC;
+	}
+
+	return FI_SUCCESS;
+}
+
+static int client_reinsert_remote_addrs(void)
+{
+	int i, ret;
+
+	for (i = 0; i < num_server_eps; i++) {
+		ret = fi_av_insert(av,
+				   remote_raw_addrs + i * remote_raw_addr_len,
+				   1, &remote_fiaddr[i], 0, NULL);
+		if (ret != 1) {
+			FT_PRINTERR("fi_av_insert", ret);
+			return ret < 0 ? ret : -FI_EOTHER;
+		}
+	}
+
+	return FI_SUCCESS;
+}
+
 static int run_test(void)
 {
 	int i, ret;
@@ -284,6 +384,11 @@ static int run_test(void)
 			for (i = 0; i < num_server_eps; i++) {
 				ft_init_av_dst_addr(av, ep, &remote_fiaddr[i]);
 			}
+			if (receiver_av_reinsert) {
+				ret = client_save_remote_addrs();
+				if (ret)
+					goto cleanup_client;
+			}
 		}
 
 		/* TODO: poll CQ while waiting for the OOB sync from the sender.
@@ -299,14 +404,9 @@ static int run_test(void)
 		}
 
 		FT_INFO("Client: Waiting for messages from %d server endpoints\n", num_server_eps);
-		/* Wait for all receive completions */
-		for (i = 0; i < num_server_eps; i++) {
-			ret = get_one_comp(rxcq);
-			if (ret) {
-				FT_PRINTERR("get_client_comp", ret);
-				goto cleanup_client;
-			}
-		}
+		ret = client_wait_for_messages();
+		if (ret)
+			goto cleanup_client;
 
 		if (ft_check_opts(FT_OPT_VERIFY_DATA)) {
 			for (i = 0; i < num_server_eps; i++) {
@@ -317,6 +417,38 @@ static int run_test(void)
 					goto cleanup_client;
 				}
 			}
+		}
+
+		if (receiver_av_reinsert) {
+			FT_INFO("Client: Remove sender addresses while wildcard receives remain valid\n");
+			ret = client_remove_remote_addrs();
+			if (ret)
+				goto cleanup_client;
+			ret = client_post_recv();
+			if (ret)
+				goto cleanup_client;
+
+			/* Tell the server to send while its address is absent from
+			 * the receiver's explicit AV. */
+			ft_sync_oob();
+			ft_sync_oob();
+			ret = client_wait_for_messages();
+			if (ret)
+				goto cleanup_client;
+
+			FT_INFO("Client: Reinsert sender addresses and receive again\n");
+			ret = client_reinsert_remote_addrs();
+			if (ret)
+				goto cleanup_client;
+			ret = client_post_recv();
+			if (ret)
+				goto cleanup_client;
+
+			ft_sync_oob();
+			ft_sync_oob();
+			ret = client_wait_for_messages();
+			if (ret)
+				goto cleanup_client;
 		}
 
 		FT_INFO("Client: Final sync before end of test\n");
@@ -372,22 +504,28 @@ cleanup_client:
 		 to make sure that the packets from different endpoints do not
 		 get re-ordered
 		 */
-		for (i = 0; i < num_server_eps; i++) {
-			ret = server_post_send(i);
-			if (ret) {
-				FT_PRINTERR("server_post_send", ret);
-				goto cleanup_server;
-			}
-
-			ret = get_one_comp(server_txcqs[i]);
-			if (ret) {
-				FT_PRINTERR("get_server_comp", ret);
-				goto cleanup_server;
-			}
-		}
+		ret = server_send_messages();
+		if (ret)
+			goto cleanup_server;
 
 		FT_INFO("Server: Sync after send complete\n");
 		ft_sync_oob();
+
+		if (receiver_av_reinsert) {
+			FT_INFO("Server: Send while receiver has removed the AV entries\n");
+			ft_sync_oob();
+			ret = server_send_messages();
+			if (ret)
+				goto cleanup_server;
+			ft_sync_oob();
+
+			FT_INFO("Server: Send after receiver reinserts the AV entries\n");
+			ft_sync_oob();
+			ret = server_send_messages();
+			if (ret)
+				goto cleanup_server;
+			ft_sync_oob();
+		}
 
 		FT_INFO("Server: Final sync before end of test\n");
 		ft_sync_oob();
@@ -413,7 +551,7 @@ int main(int argc, char **argv)
 	if (!hints)
 		return EXIT_FAILURE;
 
-	while ((op = getopt(argc, argv, "c:XLrvUh" ADDR_OPTS INFO_OPTS CS_OPTS)) != -1) {
+	while ((op = getopt(argc, argv, "c:XLRrvUh" ADDR_OPTS INFO_OPTS CS_OPTS)) != -1) {
 		switch (op) {
 		default:
 			ft_parse_addr_opts(op, optarg, &opts);
@@ -429,6 +567,9 @@ int main(int argc, char **argv)
 		case 'L':
 			implicit_av = true;
 			break;
+		case 'R':
+			receiver_av_reinsert = true;
+			break;
 		case 'r':
 			directed_recv = true;
 			break;
@@ -443,12 +584,19 @@ int main(int argc, char **argv)
 			ft_usage(argv[0], "AV message order test");
 			FT_PRINT_OPTS_USAGE("-c <int>",
 				"number of server endpoints (default 3)");
+			FT_PRINT_OPTS_USAGE("-R",
+				"remove and reinsert sender addresses on the receiver while using wildcard receives");
 			return EXIT_FAILURE;
 		}
 	}
 
 	if (directed_recv && implicit_av) {
 		FT_ERR("Directed receive cannot be used with implicit AV\n");
+		return -FI_EINVAL;
+	}
+	if (receiver_av_reinsert && (directed_recv || implicit_av ||
+				    unexpected_path)) {
+		FT_ERR("Receiver AV reinsertion requires expected wildcard receives and an explicit AV\n");
 		return -FI_EINVAL;
 	}
 
