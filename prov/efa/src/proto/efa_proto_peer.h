@@ -5,6 +5,7 @@
 #define EFA_PROTO_PEER_H
 
 #include "ofi_recvwin.h"
+#include "efa_av.h"
 #include "efa_proto_ope.h"
 #include "efa_proto_protocol.h"
 #include "efa_proto_rxe_map.h"
@@ -85,6 +86,12 @@ struct efa_proto_peer_overflow_pke_list_entry {
 	struct efa_proto_pke *pkt_entry;
 };
 
+struct efa_proto_peer_addr {
+	uint8_t raw[EFA_GID_LEN];
+	uint32_t qpn;
+	uint32_t qkey;
+};
+
 struct efa_proto_peer {
 	struct efa_proto_ep *ep;		/**< local ep */
 	bool is_self;			/**< flag indicating whether the peer is the endpoint itself */
@@ -104,12 +111,10 @@ struct efa_proto_peer {
 	/**
 	 * @brief Address handle, QP number and QKey of the peer
 	 *
-	 * @details Copied from the AV entry when the peer is constructed and not
-	 * written afterwards, so they are read without a lock. They are the same
-	 * in the implicit and explicit AV entries, so they stay correct when the
-	 * peer moves to the explicit AV and the implicit entry is freed. Every AV
-	 * entry release path destroys the entry's peers before it releases the
-	 * address handle, so ah outlives the peer.
+	 * @details Copied from the AV entry when the peer is constructed. A
+	 * detached peer retains this value until explicit reinsertion or implicit
+	 * rediscovery stores the replacement AH before publishing the peer in an
+	 * active peer map.
 	 */
 	struct efa_ah *ah;
 	uint16_t qpn;
@@ -156,15 +161,17 @@ struct efa_proto_peer {
 	/**
 	 * @brief Explicit and implicit fi_addr of the peer
 	 *
-	 * @details Same meaning as in efa_proto_av_entry: a peer in the explicit AV
-	 * has fi_addr set and implicit_fi_addr FI_ADDR_NOTAVAIL, and a peer only
-	 * in the implicit AV the reverse. Moving the peer to the explicit AV
-	 * changes them while lock-free readers can run, so they are only accessed
-	 * through efa_proto_peer_av_index(), efa_proto_peer_implicit_fi_addr(),
-	 * efa_proto_peer_is_explicit() and efa_proto_peer_move_to_explicit().
+	 * @details A peer in the explicit AV has fi_addr set and
+	 * implicit_fi_addr FI_ADDR_NOTAVAIL, and a peer only in the implicit AV
+	 * the reverse. A detached peer has both set to FI_ADDR_NOTAVAIL until
+	 * incoming traffic creates an implicit route or the address is
+	 * explicitly reinserted. Access them through the peer address helpers
+	 * below.
 	 */
 	fi_addr_t fi_addr;
 	fi_addr_t implicit_fi_addr;
+	struct efa_proto_peer_addr addr;
+	UT_hash_handle detached_hh;
 };
 
 /**
@@ -333,7 +340,7 @@ static inline fi_addr_t efa_proto_peer_implicit_fi_addr(const struct efa_proto_p
 
 /**
  * @brief Return whether the peer is in the explicit AV. Safe without the AV
- * locks; once it returns true it keeps returning true for the peer's lifetime.
+ * locks.
  */
 static inline bool efa_proto_peer_is_explicit(const struct efa_proto_peer *peer)
 {
@@ -345,7 +352,7 @@ static inline bool efa_proto_peer_is_explicit(const struct efa_proto_peer *peer)
  *
  * @details Lock-free readers can run concurrently. fi_addr is published
  * before implicit_fi_addr is cleared, so a reader can briefly see both set,
- * but never neither, and efa_proto_peer_is_explicit() never goes back to false.
+ * but never neither.
  *
  * @param[in,out]	peer	rdm peer, currently only in the implicit AV
  * @param[in]		fi_addr	explicit fi_addr of the peer
@@ -358,6 +365,14 @@ static inline void efa_proto_peer_move_to_explicit(struct efa_proto_peer *peer,
 	__atomic_store_n(&peer->fi_addr, fi_addr, __ATOMIC_RELEASE);
 	__atomic_store_n(&peer->implicit_fi_addr, FI_ADDR_NOTAVAIL, __ATOMIC_RELEASE);
 }
+
+void efa_proto_peer_detach(struct efa_proto_peer *peer);
+
+void efa_proto_peer_reattach(struct efa_proto_peer *peer,
+			     struct efa_proto_av_entry *av_entry);
+
+void efa_proto_peer_reattach_implicit(struct efa_proto_peer *peer,
+				      struct efa_proto_av_entry *av_entry);
 
 /* Macro for getting peer address string */
 #define EFA_PROTO_GET_PEER_ADDR_STR(ep, peer, peer_addr_str) \

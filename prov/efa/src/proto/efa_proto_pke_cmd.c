@@ -136,10 +136,7 @@ void efa_proto_pke_handle_tx_error(struct efa_proto_pke *pkt_entry, int prov_err
 	}
 
 	if (!pkt_entry->peer) {
-		/*
-		 * If peer is NULL, it means the peer has been removed from AV.
-		 * In this case, ignore this error completion.
-		 */
+		/* The packet's peer was removed from the AV. */
 		EFA_WARN(FI_LOG_CQ,
 			 "ignoring send error completion of a packet to a removed peer: pkt type %d, %s (%d)\n",
 			 efa_proto_pkt_type_of(pkt_entry),
@@ -355,11 +352,10 @@ void efa_proto_pke_handle_send_completion(struct efa_proto_pke *pkt_entry)
 
 	efa_proto_ep_record_tx_op_completed(ep, pkt_entry);
 	/*
-	 * For a send completion, pkt_entry->peer can be NULL in 3 situations:
+	 * For a send completion, pkt_entry->peer can be NULL in 2 situations:
 	 * 1. the pkt_entry is used for a local read operation
-	 * 2. a new peer with same gid+qpn was inserted to av, thus the peer was removed from AV.
-	 * 3. application removed the peer's address from av.
-	 * In 1, we should proceed. For 2 and 3, the send completion should be ignored.
+	 * 2. application removed the peer's address from the AV.
+	 * In 1, we should proceed. In 2, the send completion should be ignored.
 	 */
 	if (!pkt_entry->peer &&
 	    !(pkt_entry->flags & EFA_PROTO_PKE_LOCAL_READ)) {

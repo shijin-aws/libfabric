@@ -27,6 +27,11 @@ int efa_proto_peer_construct(struct efa_proto_peer *peer, struct efa_proto_ep *e
 	peer->ah = av_entry->efa_av_entry.ah;
 	peer->qpn = efa_av_entry_ep_addr(&av_entry->efa_av_entry)->qpn;
 	peer->qkey = efa_av_entry_ep_addr(&av_entry->efa_av_entry)->qkey;
+	memcpy(peer->addr.raw,
+	       efa_av_entry_ep_addr(&av_entry->efa_av_entry)->raw,
+	       sizeof(peer->addr.raw));
+	peer->addr.qpn = peer->qpn;
+	peer->addr.qkey = peer->qkey;
 	/* The peer is not reachable by other threads yet */
 	assert((av_entry->efa_av_entry.fi_addr == FI_ADDR_NOTAVAIL) !=
 	       (av_entry->implicit_fi_addr == FI_ADDR_NOTAVAIL));
@@ -62,6 +67,60 @@ int efa_proto_peer_construct(struct efa_proto_peer *peer, struct efa_proto_ep *e
 
 	efa_proto_rxe_map_construct(&peer->rxe_map);
 	return 0;
+}
+
+void efa_proto_peer_reattach(struct efa_proto_peer *peer,
+			     struct efa_proto_av_entry *av_entry)
+{
+	struct efa_ep_addr *addr =
+		efa_av_entry_ep_addr(&av_entry->efa_av_entry);
+
+	assert(efa_proto_peer_av_index(peer) == FI_ADDR_NOTAVAIL);
+	assert(efa_proto_peer_implicit_fi_addr(peer) == FI_ADDR_NOTAVAIL);
+	assert(av_entry->efa_av_entry.fi_addr != FI_ADDR_NOTAVAIL);
+	peer->qpn = addr->qpn;
+	peer->qkey = addr->qkey;
+	peer->ah = av_entry->efa_av_entry.ah;
+	__atomic_store_n(&peer->fi_addr, av_entry->efa_av_entry.fi_addr,
+			 __ATOMIC_RELEASE);
+}
+
+void efa_proto_peer_reattach_implicit(struct efa_proto_peer *peer,
+				      struct efa_proto_av_entry *av_entry)
+{
+	struct efa_ep_addr *addr =
+		efa_av_entry_ep_addr(&av_entry->efa_av_entry);
+
+	assert(efa_proto_peer_av_index(peer) == FI_ADDR_NOTAVAIL);
+	assert(efa_proto_peer_implicit_fi_addr(peer) == FI_ADDR_NOTAVAIL);
+	assert(av_entry->implicit_fi_addr != FI_ADDR_NOTAVAIL);
+	peer->qpn = addr->qpn;
+	peer->qkey = addr->qkey;
+	peer->ah = av_entry->efa_av_entry.ah;
+	__atomic_store_n(&peer->implicit_fi_addr,
+			 av_entry->implicit_fi_addr, __ATOMIC_RELEASE);
+}
+
+void efa_proto_peer_detach(struct efa_proto_peer *peer)
+{
+	struct efa_proto_pke *pkt_entry;
+
+	assert(efa_proto_peer_is_explicit(peer));
+	assert(efa_proto_peer_implicit_fi_addr(peer) == FI_ADDR_NOTAVAIL);
+
+	/*
+	 * Operations that still reference the removed address have undefined
+	 * behavior. Keep the existing completion-side protection for packets
+	 * already submitted to the device while retaining the peer itself.
+	 */
+	dlist_foreach_container(&peer->outstanding_tx_pkts,
+				struct efa_proto_pke, pkt_entry, entry) {
+		pkt_entry->flags &= ~EFA_PROTO_PKE_RNR_RETRANSMIT;
+		pkt_entry->peer = NULL;
+		pkt_entry->ope = NULL;
+	}
+
+	__atomic_store_n(&peer->fi_addr, FI_ADDR_NOTAVAIL, __ATOMIC_RELEASE);
 }
 
 /**

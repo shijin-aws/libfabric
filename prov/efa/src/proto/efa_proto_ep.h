@@ -159,11 +159,12 @@ struct efa_proto_ep {
 	/* whether this EP is on the CQ's progress_ep_list */
 	bool needs_progress;
 
-	/* fi_addr-indexed maps from this endpoint to its peers,
-	 * one for the explicit AV and one for the implicit AV. Peers are
-	 * allocated from efa_proto_peer_pool and the maps hold pointers to them. */
+	/* fi_addr-indexed maps from this endpoint to its active peers, plus an
+	 * address-keyed map of peers detached by fi_av_remove. Peers are allocated
+	 * from efa_proto_peer_pool and the maps hold pointers to them. */
 	struct efa_av_array *fi_addr_to_peer_map;
 	struct efa_av_array *fi_addr_to_peer_map_implicit;
+	struct efa_proto_peer *detached_peer_map;
 	struct ofi_bufpool *efa_proto_peer_pool;
 	/* Serializes configuration-path ep-level operations. */
 	struct ofi_genlock ctrl_lock;
@@ -280,6 +281,20 @@ int efa_proto_ep_peer_map_insert(struct efa_av_array *arr, fi_addr_t addr, struc
 	OFI_TSA_REQUIRES(efa_ctrl_lock_sym);
 
 struct efa_proto_peer *efa_proto_ep_peer_map_remove(struct efa_av_array *arr, fi_addr_t addr)
+	OFI_TSA_REQUIRES(efa_ctrl_lock_sym);
+
+struct efa_proto_peer *
+efa_proto_ep_detached_peer_lookup(struct efa_proto_ep *ep,
+				  const struct efa_ep_addr *addr)
+	OFI_TSA_REQUIRES(efa_ctrl_lock_sym);
+
+void efa_proto_ep_detached_peer_insert(struct efa_proto_ep *ep,
+				       struct efa_proto_peer *peer)
+	OFI_TSA_REQUIRES(efa_ctrl_lock_sym);
+
+struct efa_proto_peer *
+efa_proto_ep_detached_peer_remove(struct efa_proto_ep *ep,
+				  const struct efa_ep_addr *addr)
 	OFI_TSA_REQUIRES(efa_ctrl_lock_sym);
 
 struct efa_proto_ope *efa_proto_ep_alloc_rxe(struct efa_proto_ep *ep,

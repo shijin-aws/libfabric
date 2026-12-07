@@ -327,6 +327,8 @@ int efa_proto_ep_create_buffer_pools(struct efa_proto_ep *ep)
 	if (ret)
 		goto err_free;
 
+	ep->detached_peer_map = NULL;
+
 	ret = ofi_bufpool_create(&ep->peer_robuf_pool,
 				(sizeof(struct efa_proto_pke*) * (roundup_power_of_two(efa_env.recvwin_size)) +
 				sizeof(struct recvwin_cirq)),
@@ -876,6 +878,7 @@ static int efa_proto_ep_destroy_peer(struct efa_av_array *arr, void *entry,
 static void efa_proto_ep_destroy_buffer_pools(struct efa_proto_ep *efa_proto_ep)
 {
 	struct dlist_entry *entry, *tmp;
+	struct efa_proto_peer *peer, *peer_tmp;
 
 	/*
 	 * Overflow pkes sit on both peer->overflow_pke_list and (in debug mode) rx_pkt_list.
@@ -885,6 +888,8 @@ static void efa_proto_ep_destroy_buffer_pools(struct efa_proto_ep *efa_proto_ep)
 		       efa_proto_ep_release_peer_overflow_pke);
 	efa_av_array_iter(efa_proto_ep->fi_addr_to_peer_map_implicit, efa_proto_ep,
 		       efa_proto_ep_release_peer_overflow_pke);
+	HASH_ITER(detached_hh, efa_proto_ep->detached_peer_map, peer, peer_tmp)
+		efa_proto_ep_release_peer_overflow_pke(NULL, peer, efa_proto_ep);
 
 	/*
 	 * Out-of-order pkes in each peer's reorder window are owned by the
@@ -895,6 +900,8 @@ static void efa_proto_ep_destroy_buffer_pools(struct efa_proto_ep *efa_proto_ep)
 		       efa_proto_ep_release_peer_robuf_pke);
 	efa_av_array_iter(efa_proto_ep->fi_addr_to_peer_map_implicit, efa_proto_ep,
 		       efa_proto_ep_release_peer_robuf_pke);
+	HASH_ITER(detached_hh, efa_proto_ep->detached_peer_map, peer, peer_tmp)
+		efa_proto_ep_release_peer_robuf_pke(NULL, peer, efa_proto_ep);
 
 #if ENABLE_DEBUG
 	struct efa_proto_pke *pkt_entry;
@@ -956,6 +963,11 @@ static void efa_proto_ep_destroy_buffer_pools(struct efa_proto_ep *efa_proto_ep)
 		       efa_proto_ep_destroy_peer);
 	efa_av_array_iter(efa_proto_ep->fi_addr_to_peer_map_implicit, efa_proto_ep,
 		       efa_proto_ep_destroy_peer);
+	HASH_ITER(detached_hh, efa_proto_ep->detached_peer_map, peer, peer_tmp) {
+		HASH_DELETE(detached_hh, efa_proto_ep->detached_peer_map, peer);
+		efa_proto_peer_destruct(peer, efa_proto_ep);
+		ofi_buf_free(peer);
+	}
 	efa_av_array_destroy(efa_proto_ep->fi_addr_to_peer_map);
 	efa_av_array_destroy(efa_proto_ep->fi_addr_to_peer_map_implicit);
 

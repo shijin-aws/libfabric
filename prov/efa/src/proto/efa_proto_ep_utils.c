@@ -73,6 +73,51 @@ struct efa_proto_peer *efa_proto_ep_peer_map_remove(struct efa_av_array *arr, fi
 	return peer;
 }
 
+static inline void
+efa_proto_ep_peer_addr_init(struct efa_proto_peer_addr *key,
+			    const struct efa_ep_addr *addr)
+{
+	memcpy(key->raw, addr->raw, sizeof(key->raw));
+	key->qpn = addr->qpn;
+	key->qkey = addr->qkey;
+}
+
+struct efa_proto_peer *
+efa_proto_ep_detached_peer_lookup(struct efa_proto_ep *ep,
+				  const struct efa_ep_addr *addr)
+{
+	struct efa_proto_peer_addr key;
+	struct efa_proto_peer *peer;
+
+	efa_proto_ep_peer_addr_init(&key, addr);
+	HASH_FIND(detached_hh, ep->detached_peer_map, &key, sizeof(key), peer);
+	return peer;
+}
+
+void efa_proto_ep_detached_peer_insert(struct efa_proto_ep *ep,
+				       struct efa_proto_peer *peer)
+{
+	struct efa_proto_peer *existing;
+
+	HASH_FIND(detached_hh, ep->detached_peer_map, &peer->addr,
+		  sizeof(peer->addr), existing);
+	assert(!existing);
+	HASH_ADD(detached_hh, ep->detached_peer_map, addr, sizeof(peer->addr),
+		 peer);
+}
+
+struct efa_proto_peer *
+efa_proto_ep_detached_peer_remove(struct efa_proto_ep *ep,
+				  const struct efa_ep_addr *addr)
+{
+	struct efa_proto_peer *peer =
+		efa_proto_ep_detached_peer_lookup(ep, addr);
+
+	if (peer)
+		HASH_DELETE(detached_hh, ep->detached_peer_map, peer);
+	return peer;
+}
+
 /**
  * @brief get pointer to efa_proto_peer structure for a given libfabric address in
  * the explicit AV. The map is read without a lock; a peer is created on a miss
@@ -193,6 +238,13 @@ struct efa_proto_peer *efa_proto_ep_get_peer_implicit_unsafe(struct efa_proto_ep
 	if (peer)
 		goto unlock_ep;
 
+	peer = efa_proto_ep_detached_peer_remove(
+		ep, efa_av_entry_ep_addr(&av_entry->efa_av_entry));
+	if (peer) {
+		efa_proto_peer_reattach_implicit(peer, av_entry);
+		goto insert_peer;
+	}
+
 	EFA_INFO(FI_LOG_EP_DATA, "Creating peer for addr %lu\n", addr);
 	peer = ofi_buf_alloc(ep->efa_proto_peer_pool);
 	if (OFI_UNLIKELY(!peer)) {
@@ -207,6 +259,7 @@ struct efa_proto_peer *efa_proto_ep_get_peer_implicit_unsafe(struct efa_proto_ep
 		goto unlock_ep;
 	}
 
+insert_peer:
 	if (efa_proto_ep_peer_map_insert(ep->fi_addr_to_peer_map_implicit, addr, peer)) {
 		EFA_WARN(FI_LOG_EP_DATA,
 			 "Failed to insert peer into map for addr %lu\n", addr);
