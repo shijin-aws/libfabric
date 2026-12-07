@@ -939,8 +939,12 @@ static void test_impl_ibv_cq_ex_read_unknow_peer_ah(struct efa_resource *resourc
 	will_return_uint_maybe(efa_mock_efa_ibv_cq_wc_read_wc_flags_return_mock, 0);
 	will_return_uint_maybe(efa_mock_efa_ibv_cq_wc_read_src_qp_return_mock, raw_addr.qpn);
 
-	/* Post receive buffer */
-	ret = fi_recv(resource->ep, recv_buff.buff, recv_buff.size, fi_mr_desc(recv_buff.mr), peer_addr, NULL /* context */);
+	/* A receive posted for a removed address has undefined behavior. Use a
+	 * wildcard receive when testing traffic after fi_av_remove(). */
+	ret = fi_recv(resource->ep, recv_buff.buff, recv_buff.size,
+		      fi_mr_desc(recv_buff.mr),
+		      remove_peer ? FI_ADDR_UNSPEC : peer_addr,
+		      NULL /* context */);
 	assert_int_equal(ret, 0);
 
 	if (remove_peer) {
@@ -950,8 +954,8 @@ static void test_impl_ibv_cq_ex_read_unknow_peer_ah(struct efa_resource *resourc
 
 	ret = fi_cq_read(resource->cq, &cq_entry, 1);
 
-	if (remove_peer || !support_efadv_cq) {
-		/* Ignored WC because the peer is removed, or EFA device does not support extended CQ */
+	if (!support_efadv_cq) {
+		/* The EFA device cannot recover the source raw address. */
 		assert_int_equal(ret, -FI_EAGAIN);
 	}
 	else {
@@ -959,16 +963,32 @@ static void test_impl_ibv_cq_ex_read_unknow_peer_ah(struct efa_resource *resourc
 		assert_int_equal(ret, 1);
 	}
 
+	if (remove_peer) {
+		struct efa_proto_peer *detached_peer;
+		fi_addr_t implicit_fi_addr;
+
+		EFA_GENLOCK_LOCK(&efa_proto_ep->ctrl_lock, efa_ctrl_lock_sym);
+		detached_peer = efa_proto_ep_detached_peer_lookup(
+			efa_proto_ep, &raw_addr);
+		EFA_GENLOCK_UNLOCK(&efa_proto_ep->ctrl_lock,
+				   efa_ctrl_lock_sym);
+		assert_null(detached_peer);
+		implicit_fi_addr = efa_proto_peer_implicit_fi_addr(peer);
+		assert_int_not_equal(implicit_fi_addr, FI_ADDR_NOTAVAIL);
+		assert_ptr_equal(
+			efa_proto_ep_peer_map_lookup(
+				efa_proto_ep->fi_addr_to_peer_map_implicit,
+				implicit_fi_addr),
+			peer);
+		assert_non_null(peer->ah);
+		assert_int_equal(efa_proto_ep->efa_outstanding_tx_ops, 0);
+	}
+
 	efa_unit_test_buff_destruct(&recv_buff);
 
 	/* reset the mocked cq before it's polled by ep close */
 	will_return_int_always(efa_mock_efa_ibv_cq_start_poll_return_mock, ENOENT);
 
-	/* When the peer is removed, we add it implicitly and try to send a
-	 * handshake packet. So we need to reset efa_outstanding_tx_ops before
-	 * closing the endpoint. */
-	if (remove_peer)
-		efa_proto_ep->efa_outstanding_tx_ops = 0;
 	assert_int_equal(fi_close(&resource->ep->fid), 0);
 	resource->ep = NULL;
 }
@@ -1003,15 +1023,12 @@ void test_rdm_fallback_to_ibv_create_cq_ex_cq_read_ignore_forgotton_peer(void **
 }
 
 /**
- * @brief Verify that RDM endpoint progress engine ignores unknown peer AH
- * if the peer is not registered in AV, e.g. removed.
- * The endpoint receives a packet from an alien peer, which corresponds to
- * an unknown AH. The endpoint attempts to look up the AH for the peer but
- * was rightly unable to, thus ignoring the packet.
+ * @brief Verify that RDM endpoint progress reactivates a removed peer through
+ * the implicit AV when a packet matches a wildcard receive.
  *
  * @param[in]	state		struct efa_resource that is managed by the framework
  */
-void test_ibv_cq_ex_read_ignore_removed_peer(void **state)
+void test_ibv_cq_ex_read_reactivate_removed_peer(void **state)
 {
 	struct efa_resource *resource = *state;
 	test_impl_ibv_cq_ex_read_unknow_peer_ah(resource, true, true);
@@ -1025,7 +1042,7 @@ void test_rdm_fallback_to_ibv_create_cq_ex_cq_read_ignore_forgotton_peer(void **
 {
 	skip();
 }
-void test_ibv_cq_ex_read_ignore_removed_peer(void **state)
+void test_ibv_cq_ex_read_reactivate_removed_peer(void **state)
 {
 	skip();
 }

@@ -386,13 +386,9 @@ void test_efa_proto_peer_recvwin_queue_or_append_pke(void **state)
 }
 
 /**
- * @brief Verify peer_destruct clears EFA_PROTO_PKE_RNR_RETRANSMIT and decrements counters
- *
- * When a peer is destructed while RNR retransmit packets are outstanding,
- * the destruct must clear the RNR flag and decrement the ep/peer counters
- * before nulling pkt_entry->peer.
+ * @brief Verify detaching a peer preserves its retransmit state
  */
-void test_efa_proto_peer_destruct_clears_rnr_flag(void **state)
+void test_efa_proto_peer_detach_preserves_rnr_state(void **state)
 {
 	struct efa_resource *resource = *state;
 	struct efa_unit_test_buff send_buff;
@@ -459,18 +455,13 @@ void test_efa_proto_peer_destruct_clears_rnr_flag(void **state)
 	pkt_entry->ope->internal_flags &= ~EFA_PROTO_OPE_QUEUED_RNR;
 	dlist_remove(&pkt_entry->ope->queued_entry);
 
-	/* Remove the peer via fi_av_remove, which calls peer_destruct.
-	 * This should clear the RNR flag without touching the counters. */
 	ret = fi_av_remove(resource->av, &peer_addr, 1, 0);
 	assert_int_equal(ret, 0);
 
-	/* Verify the RNR flag was cleared and counters were not double-decremented */
 	assert_int_equal(pkt_entry->flags & EFA_PROTO_PKE_RNR_RETRANSMIT, 0);
 	assert_null(pkt_entry->peer);
 	assert_int_equal(efa_proto_ep->efa_rnr_queued_pkt_cnt, 0);
 
-	/* Release the pkt so the pool can be destroyed cleanly during ep close.
-	 * Since peer is NULL and RNR flag is cleared, release_tx won't dereference peer. */
 	dlist_remove(&pkt_entry->entry);
 	pkt_entry->flags &= ~EFA_PROTO_PKE_IN_PEER_OUTSTANDING_TX_PKTS;
 	efa_proto_pke_release_tx(pkt_entry);

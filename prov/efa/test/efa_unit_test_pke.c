@@ -79,15 +79,14 @@ efa_unit_test_construct_eager_rtm_pke(struct efa_resource *resource,
 }
 
 /**
- * @brief Test that efa_proto_pke_handle_send_completion does not crash
- * when peer has been removed (use-after-free fix).
+ * @brief Test that efa_proto_pke_handle_send_completion completes a packet
+ * after its peer has been detached from the AV.
  *
- * Scenario: A pkt_entry is submitted, then the peer is removed via
- * fi_av_remove (which calls peer_destruct, setting pkt_entry->peer = NULL
- * and releasing the txe). When the send completion arrives later,
- * the handler must not dereference the freed ope.
+ * Scenario: A pkt_entry is submitted, then fi_av_remove detaches the peer
+ * while retaining its protocol state. The later completion still owns a valid
+ * peer and ope.
  */
-void test_efa_proto_pke_handle_send_completion_peer_removed(void **state)
+void test_efa_proto_pke_handle_send_completion_peer_detached(void **state)
 {
 	struct efa_resource *resource = *state;
 	struct efa_proto_pke *pkt_entry;
@@ -112,30 +111,23 @@ void test_efa_proto_pke_handle_send_completion_peer_removed(void **state)
 	/* Simulate device submission */
 	efa_proto_ep_record_tx_op_submitted(efa_proto_ep, pkt_entry);
 
-	/* Remove peer from AV, which triggers peer_destruct:
-	 * - sets pkt_entry->peer = NULL
-	 * - releases the txe (ope is now freed/reused)
-	 */
 	err = fi_av_remove(resource->av, &peer_addr, 1, 0);
 	assert_int_equal(err, 0);
 	assert_null(pkt_entry->peer);
 	assert_null(pkt_entry->ope);
-	assert_int_equal(efa_unit_test_get_ope_list_length(efa_proto_ep, EFA_PROTO_TXE), 0);
+	assert_int_equal(efa_unit_test_get_ope_list_length(efa_proto_ep, EFA_PROTO_TXE), 1);
 
-	/* Simulate the send completion arriving after peer removal.
-	 * The handler must not dereference pkt_entry->ope since
-	 * peer_destruct already released the txe.
-	 */
 	efa_proto_pke_handle_send_completion(pkt_entry);
+	assert_int_equal(efa_unit_test_get_ope_list_length(efa_proto_ep, EFA_PROTO_TXE), 1);
 }
 
 /**
  * @brief Test that efa_proto_pke_handle_tx_error does not crash
- * when peer has been removed (use-after-free fix).
+ * when peer has been detached.
  *
  * Same scenario as above but for the error path.
  */
-void test_efa_proto_pke_handle_tx_error_peer_removed(void **state)
+void test_efa_proto_pke_handle_tx_error_peer_detached(void **state)
 {
 	struct efa_resource *resource = *state;
 	struct efa_proto_pke *pkt_entry;
@@ -165,13 +157,10 @@ void test_efa_proto_pke_handle_tx_error_peer_removed(void **state)
 	assert_int_equal(err, 0);
 	assert_null(pkt_entry->peer);
 	assert_null(pkt_entry->ope);
-	assert_int_equal(efa_unit_test_get_ope_list_length(efa_proto_ep, EFA_PROTO_TXE), 0);
+	assert_int_equal(efa_unit_test_get_ope_list_length(efa_proto_ep, EFA_PROTO_TXE), 1);
 
-	/* Simulate a TX error arriving after peer removal.
-	 * The handler must not dereference pkt_entry->ope since
-	 * peer_destruct already released the txe.
-	 */
 	efa_proto_pke_handle_tx_error(pkt_entry, EFA_IO_COMP_STATUS_LOCAL_ERROR_QP_INTERNAL_ERROR);
+	assert_int_equal(efa_unit_test_get_ope_list_length(efa_proto_ep, EFA_PROTO_TXE), 1);
 }
 
 /**

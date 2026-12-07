@@ -141,11 +141,11 @@ TEST_F(EfaProtoPeerTest, failed_reorder_msg_overflow_releases_rx_pkt_and_entry)
 	EXPECT_EQ(overflow_free_after, overflow_free_before);
 }
 
-TEST_F(EfaProtoPeerTest, av_remove_releases_copied_unexp_pkt)
+TEST_F(EfaProtoPeerTest, av_remove_retains_copied_unexp_pkt)
 {
 	struct efa_test_av_remove_unexp_result res = {};
 
-	ASSERT_EQ(efa_test_av_remove_releases_unexp_pkt(
+	ASSERT_EQ(efa_test_av_remove_retains_unexp_pkt(
 			  resource.ep, resource.av, peer_addr, 1, &res),
 		  0);
 	ASSERT_TRUE(res.was_unexpected);
@@ -154,38 +154,50 @@ TEST_F(EfaProtoPeerTest, av_remove_releases_copied_unexp_pkt)
 	EXPECT_EQ(res.ope_count_queued, res.ope_count_before + 1);
 
 	EXPECT_EQ(res.unexp_pool_outstanding_after,
-		  res.unexp_pool_outstanding_before);
-	EXPECT_EQ(res.ope_count_after, res.ope_count_before);
-	EXPECT_TRUE(res.unspec_unexp_queue_empty);
+		  res.unexp_pool_outstanding_queued);
+	EXPECT_EQ(res.ope_count_after, res.ope_count_queued);
+	EXPECT_EQ(res.unexpected_addr_after, (fi_addr_t) FI_ADDR_UNSPEC);
+	EXPECT_FALSE(res.unspec_unexp_queue_empty);
+	ASSERT_NE(res.reinserted_fi_addr, peer_addr);
+	EXPECT_TRUE(res.same_peer_restored);
+	EXPECT_EQ(res.unexpected_addr_after_reinsert,
+		  res.reinserted_fi_addr);
+	EXPECT_TRUE(res.unspec_unexp_queue_empty_after_reinsert);
 }
 
-TEST_F(EfaProtoPeerTest, av_remove_releases_held_unexp_pkt)
+TEST_F(EfaProtoPeerTest, av_remove_retains_held_unexp_pkt)
 {
 	struct efa_test_av_remove_unexp_result res = {};
 
-	ASSERT_EQ(efa_test_av_remove_releases_unexp_pkt(
+	ASSERT_EQ(efa_test_av_remove_retains_unexp_pkt(
 			  resource.ep, resource.av, peer_addr, 0, &res),
 		  0);
 	ASSERT_TRUE(res.was_unexpected);
 	EXPECT_EQ(res.rx_pkts_held_queued, res.rx_pkts_held_before + 1);
 	EXPECT_EQ(res.ope_count_queued, res.ope_count_before + 1);
 
-	EXPECT_EQ(res.rx_pkts_held_after, res.rx_pkts_held_before);
-	EXPECT_EQ(res.rx_pkts_to_post_after, res.rx_pkts_to_post_queued + 1);
-	EXPECT_EQ(res.ope_count_after, res.ope_count_before);
-	EXPECT_TRUE(res.unspec_unexp_queue_empty);
+	EXPECT_EQ(res.rx_pkts_held_after, res.rx_pkts_held_queued);
+	EXPECT_EQ(res.rx_pkts_to_post_after, res.rx_pkts_to_post_queued);
+	EXPECT_EQ(res.ope_count_after, res.ope_count_queued);
+	EXPECT_EQ(res.unexpected_addr_after, (fi_addr_t) FI_ADDR_UNSPEC);
+	EXPECT_FALSE(res.unspec_unexp_queue_empty);
+	ASSERT_NE(res.reinserted_fi_addr, peer_addr);
+	EXPECT_TRUE(res.same_peer_restored);
+	EXPECT_EQ(res.unexpected_addr_after_reinsert,
+		  res.reinserted_fi_addr);
+	EXPECT_TRUE(res.unspec_unexp_queue_empty_after_reinsert);
 }
 
-TEST_F(EfaProtoPeerTest, av_remove_releases_reorder_window_pke)
+TEST_F(EfaProtoPeerTest, av_remove_retains_reorder_window_pke)
 {
 	struct efa_test_av_remove_robuf_result res = {};
 
-	ASSERT_EQ(efa_test_av_remove_releases_robuf_pke(
+	ASSERT_EQ(efa_test_av_remove_retains_robuf_pke(
 			  resource.ep, resource.av, peer_addr, &res),
 		  0);
 	ASSERT_TRUE(res.was_queued);
 	EXPECT_EQ(res.ooo_pool_outstanding_queued,
 		  res.ooo_pool_outstanding_before + 1);
 	EXPECT_EQ(res.ooo_pool_outstanding_after,
-		  res.ooo_pool_outstanding_before);
+		  res.ooo_pool_outstanding_queued);
 }

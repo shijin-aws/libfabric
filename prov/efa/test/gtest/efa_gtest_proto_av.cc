@@ -181,6 +181,26 @@ TEST_F(EfaConnTest, promotion_moves_peer_without_duplicating_it)
 	EXPECT_TRUE(efa_test_av_publish_ordering_single_peer(explicit_fi_addr));
 }
 
+TEST_F(EfaConnTest, remove_detaches_peer_and_reinsert_restores_it)
+{
+	struct efa_test_av_reinsert_observation observation = {};
+
+	efa_test_resource_construct(
+		&resource,
+		efa_test_alloc_default_hints(FI_EP_RDM, EFA_FABRIC_NAME));
+	ASSERT_NE(resource.ep, nullptr);
+
+	ASSERT_EQ(efa_test_remove_detaches_peer_and_reinsert_restores_it(
+			  resource.ep, resource.av, &observation),
+		  0);
+	EXPECT_TRUE(observation.removed_from_explicit_map);
+	EXPECT_TRUE(observation.present_in_detached_map);
+	EXPECT_TRUE(observation.route_released);
+	EXPECT_TRUE(observation.same_peer_restored);
+	EXPECT_TRUE(observation.removed_from_detached_map);
+	EXPECT_TRUE(observation.state_preserved);
+}
+
 /**
  * @brief The publish ordering holds on a recycled AV entry too.
  *

@@ -69,9 +69,14 @@ struct efa_test_av_remove_unexp_result {
 	size_t ope_count_before;
 	size_t ope_count_queued;
 	size_t ope_count_after;
+	fi_addr_t unexpected_addr_after;
+	fi_addr_t reinserted_fi_addr;
+	fi_addr_t unexpected_addr_after_reinsert;
+	int same_peer_restored;
+	int unspec_unexp_queue_empty_after_reinsert;
 };
 
-int efa_test_av_remove_releases_unexp_pkt(
+int efa_test_av_remove_retains_unexp_pkt(
 	struct fid_ep *ep, struct fid_av *av, fi_addr_t peer_addr,
 	int copy_unexp, struct efa_test_av_remove_unexp_result *out);
 
@@ -82,7 +87,7 @@ struct efa_test_av_remove_robuf_result {
 	size_t ooo_pool_outstanding_after;
 };
 
-int efa_test_av_remove_releases_robuf_pke(
+int efa_test_av_remove_retains_robuf_pke(
 	struct fid_ep *ep, struct fid_av *av, fi_addr_t peer_addr,
 	struct efa_test_av_remove_robuf_result *out);
 

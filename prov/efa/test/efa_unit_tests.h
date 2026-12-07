@@ -240,7 +240,7 @@ void test_ibv_cq_ex_read_bad_recv_rdma_with_imm_status_use_unsolicited_recv(void
 void test_ibv_cq_ex_read_bad_recv_rdma_with_imm_status_use_solicited_recv(void **state);
 void test_ibv_cq_ex_read_recover_forgotten_peer_ah(void **state);
 void test_rdm_fallback_to_ibv_create_cq_ex_cq_read_ignore_forgotton_peer(void **state);
-void test_ibv_cq_ex_read_ignore_removed_peer(void **state);
+void test_ibv_cq_ex_read_reactivate_removed_peer(void **state);
 void test_efa_proto_cq_before_ep_enable(void **state);
 void test_efa_proto_cq_sread_no_wait_obj(void **state);
 void test_efa_proto_cq_sread_eagain(void **state);
@@ -559,7 +559,7 @@ void test_efa_proto_peer_move_overflow_pke_to_recvwin(void **state);
 void test_efa_proto_peer_keep_pke_in_overflow_list(void **state);
 void test_efa_proto_peer_append_overflow_pke_to_recvwin(void **state);
 void test_efa_proto_peer_recvwin_queue_or_append_pke(void **state);
-void test_efa_proto_peer_destruct_clears_rnr_flag(void **state);
+void test_efa_proto_peer_detach_preserves_rnr_state(void **state);
 void test_efa_proto_peer_abort_ooo_in_overflow(void **state);
 void test_efa_proto_peer_abort_ooo_in_recvwin(void **state);
 void test_efa_proto_peer_abort_ooo_miss(void **state);
@@ -575,8 +575,8 @@ void test_efa_proto_pke_handle_peer_error_recv_longcts_skip_unblocks_window(void
 /* begin of efa_unit_test_pke.c */
 void test_efa_proto_pke_copy_payload_neuron_uses_rdma_read(void **state);
 void test_efa_proto_pke_copy_payload_neuron_rdma_read_error(void **state);
-void test_efa_proto_pke_handle_send_completion_peer_removed(void **state);
-void test_efa_proto_pke_handle_tx_error_peer_removed(void **state);
+void test_efa_proto_pke_handle_send_completion_peer_detached(void **state);
+void test_efa_proto_pke_handle_tx_error_peer_detached(void **state);
 void test_efa_proto_pke_release_rx_list(void **state);
 void test_efa_proto_pke_alloc_rta_rxe(void **state);
 void test_efa_proto_pke_alloc_rtw_rxe(void **state);

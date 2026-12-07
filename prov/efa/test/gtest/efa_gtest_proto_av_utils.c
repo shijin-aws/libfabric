@@ -116,6 +116,69 @@ bool efa_test_av_publish_ordering_single_peer(fi_addr_t explicit_fi_addr)
 		       test_implicit_peer;
 }
 
+int efa_test_remove_detaches_peer_and_reinsert_restores_it(
+	struct fid_ep *ep_fid, struct fid_av *av_fid,
+	struct efa_test_av_reinsert_observation *observation)
+{
+	struct efa_proto_ep *ep =
+		container_of(ep_fid, struct efa_proto_ep, base_ep.util_ep.ep_fid);
+	struct efa_ep_addr raw_addr = {0};
+	struct efa_proto_peer *peer, *restored_peer, *detached_peer;
+	size_t addr_len = sizeof(raw_addr);
+	fi_addr_t fi_addr, reinserted_fi_addr;
+	int ret;
+
+	memset(observation, 0, sizeof(*observation));
+	ret = fi_getname(&ep_fid->fid, &raw_addr, &addr_len);
+	if (ret)
+		return ret;
+	raw_addr.qpn++;
+	raw_addr.qkey = 0x4321;
+
+	ret = fi_av_insert(av_fid, &raw_addr, 1, &fi_addr, 0, NULL);
+	if (ret != 1)
+		return ret < 0 ? ret : -FI_EADDRNOTAVAIL;
+
+	peer = efa_proto_ep_get_peer_explicit(ep, fi_addr);
+	if (!peer)
+		return -FI_ENOMEM;
+	peer->next_msg_id = 17;
+	peer->robuf.exp_msg_id = 23;
+
+	ret = fi_av_remove(av_fid, &fi_addr, 1, 0);
+	if (ret)
+		return ret;
+
+	observation->removed_from_explicit_map =
+		!efa_proto_ep_peer_map_lookup(ep->fi_addr_to_peer_map, fi_addr);
+	EFA_GENLOCK_LOCK(&ep->ctrl_lock, efa_ctrl_lock_sym);
+	detached_peer =
+		efa_proto_ep_detached_peer_lookup(ep, &raw_addr);
+	EFA_GENLOCK_UNLOCK(&ep->ctrl_lock, efa_ctrl_lock_sym);
+	observation->present_in_detached_map = detached_peer == peer;
+	observation->route_released =
+		efa_proto_peer_av_index(peer) == FI_ADDR_NOTAVAIL &&
+		efa_proto_peer_implicit_fi_addr(peer) == FI_ADDR_NOTAVAIL;
+
+	ret = fi_av_insert(av_fid, &raw_addr, 1, &reinserted_fi_addr, 0, NULL);
+	if (ret != 1)
+		return ret < 0 ? ret : -FI_EADDRNOTAVAIL;
+
+	restored_peer =
+		efa_proto_ep_get_peer_explicit(ep, reinserted_fi_addr);
+	observation->same_peer_restored = restored_peer == peer;
+	EFA_GENLOCK_LOCK(&ep->ctrl_lock, efa_ctrl_lock_sym);
+	detached_peer =
+		efa_proto_ep_detached_peer_lookup(ep, &raw_addr);
+	EFA_GENLOCK_UNLOCK(&ep->ctrl_lock, efa_ctrl_lock_sym);
+	observation->removed_from_detached_map = !detached_peer;
+	observation->state_preserved =
+		peer->next_msg_id == 17 && peer->robuf.exp_msg_id == 23 &&
+		peer->ah &&
+		efa_proto_peer_av_index(peer) == reinserted_fi_addr;
+	return 0;
+}
+
 int efa_test_av_publish_ordering_recycle_slot(struct fid_ep *ep,
 					      struct fid_av *av,
 					      fi_addr_t *recycled_fi_addr)

@@ -1370,7 +1370,7 @@ static size_t efa_test_dlist_count(struct dlist_entry *head)
 	return count;
 }
 
-int efa_test_av_remove_releases_unexp_pkt(
+int efa_test_av_remove_retains_unexp_pkt(
 	struct fid_ep *ep_fid, struct fid_av *av, fi_addr_t peer_addr,
 	int copy_unexp, struct efa_test_av_remove_unexp_result *out)
 {
@@ -1378,6 +1378,10 @@ int efa_test_av_remove_releases_unexp_pkt(
 		ep_fid, struct efa_proto_ep, base_ep.util_ep.ep_fid);
 	struct util_srx_ctx *srx = efa_proto_ep_get_peer_srx_ctx(ep);
 	struct efa_proto_peer *peer = efa_proto_ep_get_peer_explicit(ep, peer_addr);
+	struct efa_proto_peer *restored_peer;
+	struct efa_ep_addr raw_addr, filler_addr;
+	size_t raw_addr_len = sizeof(raw_addr);
+	fi_addr_t filler_fi_addr;
 	int saved_rx_copy_unexp = efa_env.rx_copy_unexp;
 	struct efa_proto_pke *pke;
 	struct efa_proto_ope *rxe;
@@ -1386,6 +1390,9 @@ int efa_test_av_remove_releases_unexp_pkt(
 	memset(out, 0, sizeof *out);
 	if (!peer)
 		return -FI_EINVAL;
+	ret = fi_av_lookup(av, peer_addr, &raw_addr, &raw_addr_len);
+	if (ret)
+		return ret;
 
 	pke = efa_test_reorder_pke(ep, peer, 0);
 	if (!pke)
@@ -1423,8 +1430,8 @@ int efa_test_av_remove_releases_unexp_pkt(
 	out->rx_pkts_to_post_queued = ep->efa_rx_pkts_to_post;
 	out->ope_count_queued = efa_test_dlist_count(&ep->base_ep.ope_list);
 
-	ret = fi_av_remove(av, &peer_addr, 1, 0);
 	ofi_genlock_unlock(srx->lock);
+	ret = fi_av_remove(av, &peer_addr, 1, 0);
 	if (ret)
 		return ret;
 
@@ -1433,7 +1440,27 @@ int efa_test_av_remove_releases_unexp_pkt(
 	out->rx_pkts_held_after = ep->efa_rx_pkts_held;
 	out->rx_pkts_to_post_after = ep->efa_rx_pkts_to_post;
 	out->ope_count_after = efa_test_dlist_count(&ep->base_ep.ope_list);
+	out->unexpected_addr_after = rxe->peer_rxe->addr;
 	out->unspec_unexp_queue_empty =
+		dlist_empty(&srx->unspec_unexp_msg_queue);
+
+	filler_addr = raw_addr;
+	filler_addr.qpn = raw_addr.qpn == UINT16_MAX ?
+			  raw_addr.qpn - 1 : raw_addr.qpn + 1;
+	filler_addr.qkey ^= UINT32_C(0x80000000);
+	ret = fi_av_insert(av, &filler_addr, 1, &filler_fi_addr, 0, NULL);
+	if (ret != 1)
+		return ret < 0 ? ret : -FI_EADDRNOTAVAIL;
+	ret = fi_av_insert(av, &raw_addr, 1, &out->reinserted_fi_addr, 0,
+			   NULL);
+	if (ret != 1)
+		return ret < 0 ? ret : -FI_EADDRNOTAVAIL;
+
+	restored_peer =
+		efa_proto_ep_get_peer_explicit(ep, out->reinserted_fi_addr);
+	out->same_peer_restored = restored_peer == peer;
+	out->unexpected_addr_after_reinsert = rxe->peer_rxe->addr;
+	out->unspec_unexp_queue_empty_after_reinsert =
 		dlist_empty(&srx->unspec_unexp_msg_queue);
 	return 0;
 }
@@ -1450,7 +1477,7 @@ static size_t efa_test_ep_ooo_pool_outstanding(struct efa_proto_ep *ep)
 	return pool->entry_cnt - free_cnt;
 }
 
-int efa_test_av_remove_releases_robuf_pke(
+int efa_test_av_remove_retains_robuf_pke(
 	struct fid_ep *ep_fid, struct fid_av *av, fi_addr_t peer_addr,
 	struct efa_test_av_remove_robuf_result *out)
 {
@@ -1487,8 +1514,8 @@ int efa_test_av_remove_releases_robuf_pke(
 	out->ooo_pool_outstanding_queued =
 		efa_test_ep_ooo_pool_outstanding(ep);
 
-	ret = fi_av_remove(av, &peer_addr, 1, 0);
 	ofi_genlock_unlock(srx->lock);
+	ret = fi_av_remove(av, &peer_addr, 1, 0);
 	if (ret)
 		return ret;
 

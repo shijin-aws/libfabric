@@ -1017,7 +1017,7 @@ void test_av_rdm_insert_remove_with_peer(void **state)
 	assert_non_null(entry);
 	assert_ptr_equal(efa_proto_ep_peer_map_lookup(efa_proto_ep->fi_addr_to_peer_map, fi_addr), peer);
 
-	/* Remove — peer is destroyed during av_remove */
+	/* Remove the route while retaining the peer for reinsertion */
 	fi_av_remove(resource->av, &fi_addr, 1, 0);
 	test_av_verify_av_hash_cnt(av, 0, 0, 0, 0);
 }

@@ -36,6 +36,15 @@ struct efa_test_av_publish_observation {
 	bool peer_is_migrated_peer;
 };
 
+struct efa_test_av_reinsert_observation {
+	bool removed_from_explicit_map;
+	bool present_in_detached_map;
+	bool route_released;
+	bool same_peer_restored;
+	bool removed_from_detached_map;
+	bool state_preserved;
+};
+
 /**
  * @brief Put a fabricated peer in the implicit AV and give it a peer struct
  *
@@ -101,6 +110,10 @@ int efa_test_av_publish_ordering_recycle_slot(struct fid_ep *ep,
  * observable state a duplicate-peer bug breaks.
  */
 bool efa_test_av_publish_ordering_single_peer(fi_addr_t explicit_fi_addr);
+
+int efa_test_remove_detaches_peer_and_reinsert_restores_it(
+	struct fid_ep *ep, struct fid_av *av,
+	struct efa_test_av_reinsert_observation *observation);
 
 int efa_test_get_shm_av_size(void);
 
