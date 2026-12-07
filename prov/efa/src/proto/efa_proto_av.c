@@ -383,7 +383,9 @@ static int efa_proto_av_entry_insert_shm_av(struct efa_av *av, struct efa_proto_
  * @param[in]	av	efa address vector
  * @param[in]	av_entry	efa_proto_av_entry
  */
-static void efa_proto_av_entry_deinit(struct efa_av *av, struct efa_proto_av_entry *av_entry)
+static void efa_proto_av_entry_deinit(struct efa_av *av,
+				      struct efa_proto_av_entry *av_entry,
+				      bool detach_peers)
 {
 	struct efa_proto_av *proto_av = ((struct efa_proto_av *)(av));
 	int err;
@@ -428,10 +430,20 @@ static void efa_proto_av_entry_deinit(struct efa_av *av, struct efa_proto_av_ent
 		EFA_GENLOCK_LOCK(&ep->ctrl_lock, efa_ctrl_lock_sym);
 		peer = efa_proto_ep_peer_map_remove(peer_map, fi_addr);
 		if (peer) {
-			efa_proto_peer_destruct(peer, ep);
-			ofi_buf_free(peer);
+			if (detach_peers) {
+				assert(av_entry->efa_av_entry.fi_addr !=
+				       FI_ADDR_NOTAVAIL);
+				efa_proto_peer_detach(peer);
+				efa_proto_ep_detached_peer_insert(ep, peer);
+			} else {
+				efa_proto_peer_destruct(peer, ep);
+				ofi_buf_free(peer);
+			}
 		}
 		EFA_GENLOCK_UNLOCK(&ep->ctrl_lock, efa_ctrl_lock_sym);
+		if (peer && detach_peers)
+			ofi_srx_requeue_unexp_to_unspec(
+				util_get_peer_srx(ep->peer_srx_ep), fi_addr);
 	}
 	ofi_genlock_unlock(&av->util_av.ep_list_lock);
 
@@ -505,17 +517,6 @@ struct efa_proto_av_entry *efa_proto_av_entry_alloc_explicit(struct efa_av *av,
 	dlist_init(&av_entry->implicit_av_lru_entry);
 	dlist_init(&av_entry->ah_implicit_conn_list_entry);
 
-	/* Use efa_proto_av_entry_publish to update the reverse AV
-	 * efa_proto_av_entry_publish enforces the ordering between the reverse
-	 * AV and the peer map.
-	 */
-	if (efa_proto_av_entry_publish(av, av_entry, FI_ADDR_NOTAVAIL)) {
-		efa_proto_ah_release(av->domain, entry->ah, false);
-		efa_av_entry_remove_from_util_av(av->entry_table, &av->util_av,
-						 entry, fi_addr);
-		return NULL;
-	}
-
 	/*
 	 * The explicit AV insertion is triggered by the application calling the
 	 * fi_av_insert API. Attempt shm av insertion; efa_proto_av_entry_insert_shm_av is
@@ -525,8 +526,18 @@ struct efa_proto_av_entry *efa_proto_av_entry_alloc_explicit(struct efa_av *av,
 	if (err) {
 		EFA_WARN(FI_LOG_AV, "Failed to insert fi_addr %" PRIu64
 			" into shm provider's AV: %s\n", fi_addr, fi_strerror(-err));
-		efa_proto_av_reverse_av_remove(av->cur_reverse_av,
-					     &proto_av->prv_reverse_av, entry);
+		efa_proto_ah_release(av->domain, entry->ah, false);
+		efa_av_entry_remove_from_util_av(av->entry_table, &av->util_av,
+						 entry, fi_addr);
+		return NULL;
+	}
+
+	/* Use efa_proto_av_entry_publish to update the peer and reverse AV maps.
+	 * SHM setup is completed first because publication can reattach a
+	 * detached peer and must be the last fallible step of this insertion.
+	 */
+	if (efa_proto_av_entry_publish(av, av_entry, FI_ADDR_NOTAVAIL)) {
+		efa_proto_av_entry_deinit(av, av_entry, false);
 		efa_proto_ah_release(av->domain, entry->ah, false);
 		efa_av_entry_remove_from_util_av(av->entry_table, &av->util_av,
 						 entry, fi_addr);
@@ -611,7 +622,7 @@ struct efa_proto_av_entry *efa_proto_av_entry_alloc_implicit(struct efa_av *av,
 	err = efa_proto_av_reverse_av_add(proto_av->cur_reverse_av_implicit,
 					&proto_av->prv_reverse_av_implicit, efa_av_entry);
 	if (err) {
-		efa_proto_av_entry_deinit(av, av_entry);
+		efa_proto_av_entry_deinit(av, av_entry, false);
 		goto err_release;
 	}
 
@@ -619,7 +630,7 @@ struct efa_proto_av_entry *efa_proto_av_entry_alloc_implicit(struct efa_av *av,
 	if (err) {
 		efa_proto_av_reverse_av_remove(proto_av->cur_reverse_av_implicit,
 					     &proto_av->prv_reverse_av_implicit, efa_av_entry);
-		efa_proto_av_entry_deinit(av, av_entry);
+		efa_proto_av_entry_deinit(av, av_entry, false);
 		goto err_release;
 	}
 	return av_entry;
@@ -659,7 +670,27 @@ void efa_proto_av_entry_release_explicit(struct efa_av *av,
 
 	efa_proto_av_reverse_av_remove(av->cur_reverse_av, &proto_av->prv_reverse_av,
 				     &av_entry->efa_av_entry);
-	efa_proto_av_entry_deinit(av, av_entry);
+	efa_proto_av_entry_deinit(av, av_entry, false);
+	efa_proto_ah_release(av->domain, av_entry->efa_av_entry.ah, false);
+	efa_av_entry_remove_from_util_av(av->entry_table, &av->util_av,
+					 &av_entry->efa_av_entry,
+					 av_entry->efa_av_entry.fi_addr);
+}
+
+static void
+efa_proto_av_entry_remove_explicit(struct efa_av *av,
+				   struct efa_proto_av_entry *av_entry)
+	OFI_TSA_REQUIRES(efa_util_av_lock_sym)
+	OFI_TSA_REQUIRES(efa_util_domain_lock_sym)
+{
+	struct efa_proto_av *proto_av = (struct efa_proto_av *) av;
+
+	assert(ofi_genlock_held(&av->util_av.lock));
+
+	efa_proto_av_reverse_av_remove(av->cur_reverse_av,
+				      &proto_av->prv_reverse_av,
+				      &av_entry->efa_av_entry);
+	efa_proto_av_entry_deinit(av, av_entry, true);
 	efa_proto_ah_release(av->domain, av_entry->efa_av_entry.ah, false);
 	efa_av_entry_remove_from_util_av(av->entry_table, &av->util_av,
 					 &av_entry->efa_av_entry,
@@ -684,7 +715,7 @@ void efa_proto_av_entry_release_implicit(struct efa_av *av, struct efa_proto_av_
 				     &proto_av->prv_reverse_av_implicit,
 				     &av_entry->efa_av_entry);
 
-	efa_proto_av_entry_deinit(av, av_entry);
+	efa_proto_av_entry_deinit(av, av_entry, false);
 
 	dlist_remove(&av_entry->ah_implicit_conn_list_entry);
 	efa_proto_ah_release(av->domain, av_entry->efa_av_entry.ah, true);
@@ -713,7 +744,7 @@ void efa_proto_av_entry_release_implicit_ah_unsafe(struct efa_av *av,
 				     &proto_av->prv_reverse_av_implicit,
 				     &av_entry->efa_av_entry);
 
-	efa_proto_av_entry_deinit(av, av_entry);
+	efa_proto_av_entry_deinit(av, av_entry, false);
 
 	assert(ofi_genlock_held(&av->domain->util_domain.lock));
 	dlist_remove(&av_entry->ah_implicit_conn_list_entry);
@@ -1178,6 +1209,92 @@ efa_proto_av_get_addr_from_peer_rx_entry(struct fi_peer_rx_entry *rx_entry)
 	return efa_proto_peer_av_index(pke->peer);
 }
 
+static void
+efa_proto_av_resolve_ep_unspec_rx_entries(struct efa_proto_ep *ep)
+{
+	struct fid_peer_srx *peer_srx = util_get_peer_srx(ep->peer_srx_ep);
+
+	peer_srx->owner_ops->foreach_unspec_addr(
+		peer_srx, &efa_proto_av_get_addr_from_peer_rx_entry);
+}
+
+static bool
+efa_proto_av_entry_has_detached_peer(struct efa_av *av,
+				     struct efa_proto_av_entry *av_entry)
+{
+	struct efa_ep_addr *addr =
+		efa_av_entry_ep_addr(&av_entry->efa_av_entry);
+	struct dlist_entry *entry;
+	struct efa_proto_ep *ep;
+	bool found = false;
+
+	ofi_genlock_lock(&av->util_av.ep_list_lock);
+	dlist_foreach(&av->util_av.ep_list, entry) {
+		ep = container_of(entry, struct efa_proto_ep,
+				  base_ep.util_ep.av_entry);
+		EFA_GENLOCK_LOCK(&ep->ctrl_lock, efa_ctrl_lock_sym);
+		found = !!efa_proto_ep_detached_peer_lookup(ep, addr);
+		EFA_GENLOCK_UNLOCK(&ep->ctrl_lock, efa_ctrl_lock_sym);
+		if (found)
+			break;
+	}
+	ofi_genlock_unlock(&av->util_av.ep_list_lock);
+	return found;
+}
+
+static int
+efa_proto_av_entry_attach_detached_peers(struct efa_av *av,
+					 struct efa_proto_av_entry *av_entry)
+{
+	struct efa_ep_addr *addr =
+		efa_av_entry_ep_addr(&av_entry->efa_av_entry);
+	fi_addr_t fi_addr = av_entry->efa_av_entry.fi_addr;
+	struct dlist_entry *entry;
+	struct efa_proto_ep *ep;
+	struct efa_proto_peer *peer;
+	int err = 0;
+
+	ofi_genlock_lock(&av->util_av.ep_list_lock);
+
+	dlist_foreach(&av->util_av.ep_list, entry) {
+		ep = container_of(entry, struct efa_proto_ep,
+				  base_ep.util_ep.av_entry);
+		EFA_GENLOCK_LOCK(&ep->ctrl_lock, efa_ctrl_lock_sym);
+		peer = efa_proto_ep_detached_peer_lookup(ep, addr);
+		EFA_GENLOCK_UNLOCK(&ep->ctrl_lock, efa_ctrl_lock_sym);
+		if (!peer)
+			continue;
+
+		err = efa_av_array_reserve(ep->fi_addr_to_peer_map, fi_addr);
+		if (err) {
+			EFA_WARN(FI_LOG_AV,
+				 "Cannot reserve peer map slot for fi_addr %" PRIu64
+				 ": %s\n", fi_addr, fi_strerror(-err));
+			goto out;
+		}
+	}
+
+	dlist_foreach(&av->util_av.ep_list, entry) {
+		ep = container_of(entry, struct efa_proto_ep,
+				  base_ep.util_ep.av_entry);
+		EFA_GENLOCK_LOCK(&ep->ctrl_lock, efa_ctrl_lock_sym);
+		peer = efa_proto_ep_detached_peer_remove(ep, addr);
+		if (peer) {
+			efa_proto_peer_reattach(peer, av_entry);
+			err = efa_proto_ep_peer_map_insert(
+				ep->fi_addr_to_peer_map, fi_addr, peer);
+			assert(!err);
+		}
+		EFA_GENLOCK_UNLOCK(&ep->ctrl_lock, efa_ctrl_lock_sym);
+		if (peer)
+			efa_proto_av_resolve_ep_unspec_rx_entries(ep);
+	}
+
+out:
+	ofi_genlock_unlock(&av->util_av.ep_list_lock);
+	return err;
+}
+
 
 /**
  * @brief Move every endpoint's peer from an implicit to an explicit fi_addr
@@ -1205,7 +1322,9 @@ static int efa_proto_av_entry_move_peer_maps(struct efa_av *av,
 	fi_addr_t fi_addr = av_entry->efa_av_entry.fi_addr;
 	struct dlist_entry *entry;
 	struct efa_proto_ep *ep;
-	struct efa_proto_peer *peer;
+	struct efa_proto_peer *peer, *detached_peer;
+	struct efa_ep_addr *addr =
+		efa_av_entry_ep_addr(&av_entry->efa_av_entry);
 	int err = 0;
 
 	ofi_genlock_lock(&av->util_av.ep_list_lock);
@@ -1228,20 +1347,30 @@ static int efa_proto_av_entry_move_peer_maps(struct efa_av *av,
 				  base_ep.util_ep.av_entry);
 
 		EFA_GENLOCK_LOCK(&ep->ctrl_lock, efa_ctrl_lock_sym);
+		detached_peer =
+			efa_proto_ep_detached_peer_remove(ep, addr);
 		peer = efa_proto_ep_peer_map_remove(ep->fi_addr_to_peer_map_implicit,
 						  implicit_fi_addr);
-		if (peer) {
+		assert(!peer || !detached_peer);
+		if (detached_peer) {
+			peer = detached_peer;
+			efa_proto_peer_reattach(peer, av_entry);
+		} else if (peer) {
 			/* Lock-free readers can be using this peer on other
 			 * threads. The peer holds its own ah, qpn and qkey and
 			 * never points at the implicit entry, so the entry can
 			 * be freed once its fi_addr has been replaced. */
 			efa_proto_peer_move_to_explicit(peer, fi_addr);
+		}
+		if (peer) {
 			/* The slot was reserved above, so this cannot fail */
 			err = efa_proto_ep_peer_map_insert(ep->fi_addr_to_peer_map,
 							 fi_addr, peer);
 			assert(!err);
 		}
 		EFA_GENLOCK_UNLOCK(&ep->ctrl_lock, efa_ctrl_lock_sym);
+		if (peer)
+			efa_proto_av_resolve_ep_unspec_rx_entries(ep);
 	}
 
 out:
@@ -1265,14 +1394,14 @@ out:
  * once the peers have moved. That is what keeps this function free of an unwind
  * path: moving the peers back would have to move each peer back to the
  * implicit peer map and restore its implicit fi_addr, and the restore could
- * itself fail and leave a peer in neither map. A brand new entry has no peers yet, so there is nothing
- * to reserve against and the caller unwinds an add failure instead.
+ * itself fail and leave a peer in neither map. A brand new entry without a
+ * detached peer has no peers to move, so there is nothing to reserve against
+ * and the caller unwinds an add failure instead.
  *
  * @param[in]	av		address vector
  * @param[in]	av_entry	entry to publish, in state UNPUBLISHED
  * @param[in]	implicit_fi_addr	implicit fi_addr whose peers move to this
  *				entry, or FI_ADDR_NOTAVAIL when the entry is new
- *				and has no peers yet
  * @return	0 on success, or a negative libfabric error code
  */
 static int efa_proto_av_entry_publish(struct efa_av *av,
@@ -1282,21 +1411,29 @@ static int efa_proto_av_entry_publish(struct efa_av *av,
 {
 	struct efa_proto_av *proto_av = ((struct efa_proto_av *) (av));
 	struct efa_prv_reverse_av *prv_entry;
+	bool has_detached_peer;
 	int err;
 
 	assert(EFA_GENLOCK_HELD(&av->util_av.lock, efa_util_av_lock_sym));
 	EFA_PROTO_AV_ENTRY_ASSERT_PUBLISH_STATE(av_entry,
 					      EFA_PROTO_AV_ENTRY_UNPUBLISHED);
 
-	if (implicit_fi_addr != FI_ADDR_NOTAVAIL) {
+	has_detached_peer =
+		efa_proto_av_entry_has_detached_peer(av, av_entry);
+
+	if (implicit_fi_addr != FI_ADDR_NOTAVAIL || has_detached_peer) {
 		err = efa_proto_av_reverse_av_reserve(av->cur_reverse_av,
 						    &av_entry->efa_av_entry,
 						    &prv_entry);
 		if (err)
 			return err;
 
-		err = efa_proto_av_entry_move_peer_maps(av, av_entry,
-						      implicit_fi_addr);
+		if (implicit_fi_addr != FI_ADDR_NOTAVAIL)
+			err = efa_proto_av_entry_move_peer_maps(
+				av, av_entry, implicit_fi_addr);
+		else
+			err = efa_proto_av_entry_attach_detached_peers(
+				av, av_entry);
 		if (err) {
 			free(prv_entry);
 			return err;
@@ -1349,11 +1486,8 @@ static int efa_proto_av_entry_implicit_to_explicit(struct efa_av *av,
 	int cleanup_err, err;
 	struct efa_ah *ah;
 	struct efa_proto_av_entry *implicit_av_entry, *explicit_av_entry;
-	struct efa_proto_ep *ep;
-	struct dlist_entry *entry;
 	struct util_av_entry *explicit_util_av_entry;
 	struct efa_av_entry *explicit_base_entry;
-	struct fid_peer_srx *peer_srx;
 
 	EFA_INFO(FI_LOG_AV,
 		 "Moving peer with implicit fi_addr %" PRIu64
@@ -1453,20 +1587,6 @@ static int efa_proto_av_entry_implicit_to_explicit(struct efa_av *av,
 		 "Peer with implicit fi_addr %" PRIu64
 		 " moved to explicit AV. Explicit fi_addr: %" PRIu64 "\n",
 		 implicit_fi_addr, *fi_addr);
-
-	/* Call foreach_unspec_addr to move unexpected messages
-	 * from the unspecified queue to the specified queues. The peer maps were
-	 * already updated by efa_proto_av_entry_publish above.
-	 *
-	 * util_ep is bound to the explicit util_av, so the explicit util_av's
-	 * ep_list contains all of the endpoints bound to this AV */
-	ofi_genlock_lock(&av->util_av.ep_list_lock);
-	dlist_foreach(&av->util_av.ep_list, entry) {
-		ep = container_of(entry, struct efa_proto_ep, base_ep.util_ep.av_entry);
-		peer_srx = util_get_peer_srx(ep->peer_srx_ep);
-		peer_srx->owner_ops->foreach_unspec_addr(peer_srx, &efa_proto_av_get_addr_from_peer_rx_entry);
-	}
-	ofi_genlock_unlock(&av->util_av.ep_list_lock);
 
 	return FI_SUCCESS;
 }
@@ -1694,7 +1814,9 @@ static int efa_proto_av_remove(struct fid_av *av_fid, fi_addr_t *fi_addr,
 			break;
 		}
 
-		efa_proto_av_entry_release_explicit(av, container_of(entry, struct efa_proto_av_entry, efa_av_entry));
+		efa_proto_av_entry_remove_explicit(
+			av, container_of(entry, struct efa_proto_av_entry,
+					 efa_av_entry));
 	}
 
 	if (i < count) {
