@@ -504,6 +504,50 @@ static void util_foreach_unspec(struct fid_peer_srx *srx,
 	ofi_genlock_unlock(&srx_ctx->unexp_lock);
 }
 
+static size_t util_requeue_unexp_queue_to_unspec(
+	struct slist *src, struct dlist_entry *dst)
+{
+	struct util_rx_entry *entry;
+	size_t count = 0;
+
+	while (!slist_empty(src)) {
+		entry = container_of(slist_remove_head(src),
+				     struct util_rx_entry, s_entry);
+		entry->peer_entry.addr = FI_ADDR_UNSPEC;
+		dlist_insert_tail(&entry->d_entry, dst);
+		count++;
+	}
+
+	return count;
+}
+
+void ofi_srx_requeue_unexp_to_unspec(struct fid_peer_srx *srx,
+				     fi_addr_t addr)
+{
+	struct util_srx_ctx *srx_ctx = srx->ep_fid.fid.context;
+	struct util_unexp_peer *unexp_peer;
+	size_t count;
+
+	if (!srx_ctx->dir_recv || addr == FI_ADDR_UNSPEC)
+		return;
+
+	ofi_genlock_lock(&srx_ctx->unexp_lock);
+	unexp_peer = ofi_array_at(&srx_ctx->src_unexp_peers, addr);
+	if (!unexp_peer->cnt)
+		goto out;
+
+	count = util_requeue_unexp_queue_to_unspec(
+		&unexp_peer->msg_queue, &srx_ctx->unspec_unexp_msg_queue);
+	count += util_requeue_unexp_queue_to_unspec(
+		&unexp_peer->tag_queue, &srx_ctx->unspec_unexp_tag_queue);
+	assert(count == unexp_peer->cnt);
+	unexp_peer->cnt = 0;
+	dlist_remove(&unexp_peer->entry);
+
+out:
+	ofi_genlock_unlock(&srx_ctx->unexp_lock);
+}
+
 static struct fi_ops_srx_owner util_srx_owner_ops = {
 	.size = sizeof(struct fi_ops_srx_owner),
 	.get_msg = util_get_msg,
