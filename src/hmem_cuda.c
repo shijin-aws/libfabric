@@ -1271,6 +1271,8 @@ struct cuda_async_copy_event {
 
 #define CUDA_IPC_EVENT_POOL_SIZE 128
 
+static void cuda_memcpy_batch_init(void);
+
 static struct cuda_async_copy_event cuda_ipc_events[CUDA_IPC_EVENT_POOL_SIZE];
 static ofi_atomic32_t cuda_ipc_event_pool_initialized;
 static ofi_atomic32_t cuda_ipc_event_next;
@@ -1307,6 +1309,7 @@ static int cuda_ipc_event_pool_init(void)
 		}
 	}
 
+	cuda_memcpy_batch_init();
 	ofi_atomic_initialize32(&cuda_ipc_event_next, 0);
 	ofi_atomic_store_explicit32(&cuda_ipc_event_pool_initialized, 1,
 				    memory_order_release);
@@ -1414,6 +1417,93 @@ int cuda_async_copy_from_dev(uint64_t device, void *dst, const void *src,
 	return FI_SUCCESS;
 }
 
+/*
+ * Batched async copies (PoC). cudaMemcpyBatchAsync issues many copies with
+ * one call, which costs far less per copy than one cudaMemcpyAsync each. Its
+ * signature changed in CUDA 13 (the failIdx argument was dropped), so it is
+ * only used with a CUDA 13 or newer runtime. Copies within a batch are not
+ * ordered with respect to each other; the batch as a whole is stream ordered.
+ */
+#if CUDART_VERSION >= 13000
+typedef cudaError_t (*cuda_memcpy_batch_async_fn)(void *const *dsts,
+		const void *const *srcs, const size_t *sizes, size_t count,
+		struct cudaMemcpyAttributes *attrs, size_t *attrs_idxs,
+		size_t num_attrs, cudaStream_t stream);
+static cuda_memcpy_batch_async_fn cuda_memcpy_batch_async;
+#endif
+
+static void cuda_memcpy_batch_init(void)
+{
+#if CUDART_VERSION >= 13000
+	cudaError_t (*get_version)(int *);
+	void *handle = cuda_attr.runtime_handle ?
+		       cuda_attr.runtime_handle : RTLD_DEFAULT;
+	int version = 0;
+
+	get_version = dlsym(handle, "cudaRuntimeGetVersion");
+	if (!get_version || get_version(&version) != cudaSuccess ||
+	    version < 13000) {
+		FI_INFO(&core_prov, FI_LOG_CORE,
+			"cudaMemcpyBatchAsync not used (runtime %d)\n", version);
+		return;
+	}
+	cuda_memcpy_batch_async = dlsym(handle, "cudaMemcpyBatchAsync");
+	FI_INFO(&core_prov, FI_LOG_CORE, "cudaMemcpyBatchAsync %s\n",
+		cuda_memcpy_batch_async ? "available" : "not found");
+#endif
+}
+
+int cuda_async_copy_batch(void *const *dsts, const void *const *srcs,
+			  const size_t *sizes, size_t count,
+			  ofi_hmem_async_event_t event)
+{
+	struct cuda_async_copy_event *ev = event;
+	cudaError_t cuda_ret;
+	CUresult ret;
+	size_t i;
+
+#if CUDART_VERSION >= 13000
+	if (cuda_memcpy_batch_async && count > 1) {
+		struct cudaMemcpyAttributes attr = {
+			.srcAccessOrder = cudaMemcpySrcAccessOrderStream,
+		};
+		size_t attr_idx = 0;
+
+		cuda_ret = cuda_memcpy_batch_async(dsts, srcs, sizes, count,
+						   &attr, &attr_idx, 1,
+						   (cudaStream_t) ev->stream);
+		if (cuda_ret == cudaSuccess)
+			goto record;
+		FI_WARN(&core_prov, FI_LOG_CORE,
+			"cudaMemcpyBatchAsync failed: %s:%s, falling back\n",
+			ofi_cudaGetErrorName(cuda_ret),
+			ofi_cudaGetErrorString(cuda_ret));
+	}
+#endif
+	for (i = 0; i < count; i++) {
+		cuda_ret = cuda_ops.cudaMemcpyAsync(dsts[i], srcs[i], sizes[i],
+						    cudaMemcpyDefault,
+						    ev->stream);
+		if (cuda_ret != cudaSuccess) {
+			FI_WARN(&core_prov, FI_LOG_CORE,
+				"cudaMemcpyAsync failed: %s:%s\n",
+				ofi_cudaGetErrorName(cuda_ret),
+				ofi_cudaGetErrorString(cuda_ret));
+			return -FI_EIO;
+		}
+	}
+#if CUDART_VERSION >= 13000
+record:
+#endif
+	ret = cuda_ops.cuEventRecord(ev->event, ev->stream);
+	if (ret != CUDA_SUCCESS) {
+		FI_WARN(&core_prov, FI_LOG_CORE,
+			"cuEventRecord failed: %d\n", ret);
+		return -FI_EIO;
+	}
+	return FI_SUCCESS;
+}
+
 int cuda_async_copy_query(ofi_hmem_async_event_t event)
 {
 	struct cuda_async_copy_event *ev = event;
@@ -1484,6 +1574,13 @@ int cuda_async_copy_from_dev(uint64_t device, void *dst, const void *src,
 }
 
 int cuda_async_copy_query(ofi_hmem_async_event_t event)
+{
+	return -FI_ENOSYS;
+}
+
+int cuda_async_copy_batch(void *const *dsts, const void *const *srcs,
+			  const size_t *sizes, size_t count,
+			  ofi_hmem_async_event_t event)
 {
 	return -FI_ENOSYS;
 }

@@ -43,6 +43,7 @@ struct smr_env smr_env = {
 	.max_gdrcopy_size = SMR_MAX_GDRCOPY_SIZE,
 	.use_xpmem = false,
 	.buffer_threshold = 1,
+	.ipc_batch = true,
 };
 
 static void smr_init_env(void)
@@ -60,6 +61,7 @@ static void smr_init_env(void)
 		smr_env.max_gdrcopy_size = SMR_INJECT_SIZE;
 	}
 	fi_param_get_bool(&smr_prov, "use_xpmem", &smr_env.use_xpmem);
+	fi_param_get_bool(&smr_prov, "ipc_batch", &smr_env.ipc_batch);
 	fi_param_get_size_t(&smr_prov, "buffer_threshold",
 			    &smr_env.buffer_threshold);
 }
@@ -237,6 +239,9 @@ SHM_INI
 	fi_param_define(&smr_prov, "use_xpmem", FI_PARAM_BOOL,
 			"Enable XPMEM over CMA when possible "
 			"(default: false)");
+	fi_param_define(&smr_prov, "ipc_batch", FI_PARAM_BOOL,
+			"Submit the CUDA IPC copies found in one progress pass "
+			"as a batch (PoC). Default: true");
 	fi_param_define(&smr_prov, "buffer_threshold", FI_PARAM_SIZE_T,
 			"When to start requesting forced unexpected messaging "
 			"buffering. (default: 1)");

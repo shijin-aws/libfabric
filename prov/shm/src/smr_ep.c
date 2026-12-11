@@ -1080,6 +1080,8 @@ int smr_endpoint(struct fid_domain *domain, struct fi_info *info,
 	ep->async_ipc_count = 0;
 	ep->rma_ordered = (info->tx_attr->msg_order |
 			    info->rx_attr->msg_order) & SMR_RMA_ORDER;
+	dlist_init(&ep->ipc_batch_list);
+	ep->ipc_batch_count = 0;
 	slist_init(&ep->overflow_list);
 
 	ep->min_multi_recv_size = SMR_INJECT_SIZE;

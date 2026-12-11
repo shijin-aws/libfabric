@@ -521,6 +521,26 @@ static int smr_ipc_async_copy(struct smr_ep *ep, struct smr_cmd *cmd,
 	smr_init_rx_pend(ipc_entry, cmd, rx_entry, NULL, iov, iov_count);
 	ipc_entry->ipc_entry = mr_entry;
 
+	if (smr_env.ipc_batch && iface == FI_HMEM_CUDA && iov_count == 1 &&
+	    iov[0].iov_len >= cmd->hdr.size) {
+		size_t i = ep->ipc_batch_count++;
+
+		if (cmd->hdr.op == ofi_op_read_req) {
+			ep->ipc_batch_dst[i] = ptr;
+			ep->ipc_batch_src[i] = iov[0].iov_base;
+		} else {
+			ep->ipc_batch_dst[i] = iov[0].iov_base;
+			ep->ipc_batch_src[i] = ptr;
+		}
+		ep->ipc_batch_size[i] = cmd->hdr.size;
+		ipc_entry->async_event = NULL;
+		dlist_insert_tail(&ipc_entry->entry, &ep->ipc_batch_list);
+		ep->async_ipc_count++;
+		if (ep->ipc_batch_count == SMR_IPC_BATCH_MAX)
+			smr_ipc_batch_flush(ep);
+		return FI_SUCCESS;
+	}
+
 	ret = ofi_create_async_copy_event(iface, device,
 					  &ipc_entry->async_event);
 	if (ret < 0)
@@ -1526,6 +1546,44 @@ static void smr_progress_cmd(struct smr_ep *ep)
 			break;
 		}
 	}
+
+	smr_ipc_batch_flush(ep);
+}
+
+/*
+ * Submit the CUDA IPC copies staged in this progress pass with one batched
+ * call and one event, then hand them to the async completion list. They all
+ * share the event, so none of them is reported complete before the whole
+ * batch has landed, and completions keep their list order.
+ */
+void smr_ipc_batch_flush(struct smr_ep *ep)
+{
+	struct smr_pend_entry *pend;
+	ofi_hmem_async_event_t event = NULL;
+	int ret;
+
+	if (!ep->ipc_batch_count)
+		return;
+
+	ret = ofi_create_async_copy_event(FI_HMEM_CUDA, 0, &event);
+	if (!ret)
+		ret = cuda_async_copy_batch(ep->ipc_batch_dst,
+					    ep->ipc_batch_src,
+					    ep->ipc_batch_size,
+					    ep->ipc_batch_count, event);
+	if (ret)
+		FI_WARN(&smr_prov, FI_LOG_EP_CTRL,
+			"batched IPC copy of %zu failed: %d\n",
+			ep->ipc_batch_count, ret);
+
+	while (!dlist_empty(&ep->ipc_batch_list)) {
+		dlist_pop_front(&ep->ipc_batch_list, struct smr_pend_entry,
+				pend, entry);
+		/* a NULL event makes the completion report an error */
+		pend->async_event = ret ? NULL : event;
+		dlist_insert_tail(&pend->entry, &ep->async_cpy_list);
+	}
+	ep->ipc_batch_count = 0;
 }
 
 static void smr_progress_async_ipc(struct smr_ep *ep,
@@ -1542,7 +1600,8 @@ static void smr_progress_async_ipc(struct smr_ep *ep,
 	iface = ipc_entry->cmd->data.ipc_info.iface;
 	device = ipc_entry->cmd->data.ipc_info.device;
 
-	ret = ofi_async_copy_query(iface, ipc_entry->async_event);
+	ret = ipc_entry->async_event ?
+	      ofi_async_copy_query(iface, ipc_entry->async_event) : -FI_EIO;
 	if (ret == -FI_EBUSY)
 		return;
 
@@ -1620,6 +1679,9 @@ void smr_progress_async(struct smr_ep *ep)
 {
 	struct smr_pend_entry *async_entry;
 	struct dlist_entry *tmp;
+
+	/* submit copies staged outside the command loop (e.g. unexpected msgs) */
+	smr_ipc_batch_flush(ep);
 
 	dlist_foreach_container_safe(&ep->async_cpy_list,
 				     struct smr_pend_entry,

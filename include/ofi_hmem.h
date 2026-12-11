@@ -214,6 +214,9 @@ int cuda_async_copy_to_dev(uint64_t device, void *dst, const void *src,
 int cuda_async_copy_from_dev(uint64_t device, void *dst, const void *src,
 			     size_t size, ofi_hmem_async_event_t event);
 int cuda_async_copy_query(ofi_hmem_async_event_t event);
+int cuda_async_copy_batch(void *const *dsts, const void *const *srcs,
+			  const size_t *sizes, size_t count,
+			  ofi_hmem_async_event_t event);
 int cuda_hmem_init(void);
 int cuda_hmem_cleanup(void);
 bool cuda_is_addr_valid(const void *addr, uint64_t *device, uint64_t *flags);

@@ -50,6 +50,7 @@ struct smr_env {
 	size_t	max_gdrcopy_size;
 	int	use_xpmem;
 	size_t	buffer_threshold;
+	int	ipc_batch;
 };
 
 extern struct smr_env smr_env;

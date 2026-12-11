@@ -37,6 +37,8 @@
 #include "ofi_shm_p2p.h"
 #include "ofi_util.h"
 
+#define SMR_IPC_BATCH_MAX 256
+
 struct smr_ep {
 	struct util_ep		util_ep;
 	size_t			tx_size;
@@ -58,6 +60,13 @@ struct smr_ep {
 	struct dlist_entry	sar_list;
 	struct dlist_entry	async_cpy_list;
 	struct dlist_entry	unexp_cmd_list;
+
+	/* CUDA IPC copies staged in this progress pass, submitted together */
+	struct dlist_entry	ipc_batch_list;
+	size_t			ipc_batch_count;
+	void			*ipc_batch_dst[SMR_IPC_BATCH_MAX];
+	const void		*ipc_batch_src[SMR_IPC_BATCH_MAX];
+	size_t			ipc_batch_size[SMR_IPC_BATCH_MAX];
 	size_t			min_multi_recv_size;
 
 	int			ep_idx;
@@ -354,6 +363,7 @@ void smr_try_send_cmd(struct smr_ep *ep, struct smr_cmd *cmd);
 int smr_unexp_start(struct fi_peer_rx_entry *rx_entry);
 
 void smr_progress_async(struct smr_ep *ep);
+void smr_ipc_batch_flush(struct smr_ep *ep);
 static inline void smr_progress_async_noop(struct smr_ep *ep)
 {
 	// noop
