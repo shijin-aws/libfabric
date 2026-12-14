@@ -1586,8 +1586,8 @@ void smr_ipc_batch_flush(struct smr_ep *ep)
 	ep->ipc_batch_count = 0;
 }
 
-static void smr_progress_async_ipc(struct smr_ep *ep,
-				   struct smr_pend_entry *ipc_entry)
+static int smr_progress_async_ipc(struct smr_ep *ep,
+				  struct smr_pend_entry *ipc_entry)
 {
 	struct smr_domain *domain;
 	enum fi_hmem_iface iface;
@@ -1603,7 +1603,7 @@ static void smr_progress_async_ipc(struct smr_ep *ep,
 	ret = ipc_entry->async_event ?
 	      ofi_async_copy_query(iface, ipc_entry->async_event) : -FI_EIO;
 	if (ret == -FI_EBUSY)
-		return;
+		return ret;
 
 	if (ret) {
 		FI_WARN(&smr_prov, FI_LOG_EP_CTRL,
@@ -1640,6 +1640,7 @@ static void smr_progress_async_ipc(struct smr_ep *ep,
 	dlist_remove(&ipc_entry->entry);
 	ofi_buf_free(ipc_entry);
 	ep->async_ipc_count--;
+	return 0;
 }
 
 static void smr_progress_async_sar(struct smr_ep *ep,
@@ -1679,6 +1680,7 @@ void smr_progress_async(struct smr_ep *ep)
 {
 	struct smr_pend_entry *async_entry;
 	struct dlist_entry *tmp;
+	ofi_hmem_async_event_t busy_event = NULL;
 
 	/* submit copies staged outside the command loop (e.g. unexpected msgs) */
 	smr_ipc_batch_flush(ep);
@@ -1688,7 +1690,12 @@ void smr_progress_async(struct smr_ep *ep)
 				     async_entry, entry, tmp) {
 		switch (async_entry->cmd->hdr.proto) {
 		case smr_proto_ipc:
-			smr_progress_async_ipc(ep, async_entry);
+			/* entries of one batch share an event: query it once */
+			if (async_entry->async_event &&
+			    async_entry->async_event == busy_event)
+				break;
+			if (smr_progress_async_ipc(ep, async_entry) == -FI_EBUSY)
+				busy_event = async_entry->async_event;
 			break;
 		case smr_proto_sar:
 			smr_progress_async_sar(ep, async_entry);
