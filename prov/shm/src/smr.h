@@ -52,6 +52,7 @@ struct smr_ep {
 	struct ofi_bufpool	*cmd_ctx_pool;
 	struct ofi_bufpool	*unexp_buf_pool;
 	struct ofi_bufpool	*pend_pool;
+	struct ofi_bufpool	*atomic_pend_pool;
 
 	struct slist		overflow_list;
 	struct dlist_entry	sar_list;
@@ -188,20 +189,30 @@ struct smr_pend_entry {
 	struct iovec			iov[SMR_IOV_LIMIT];
 	size_t				iov_count;
 	struct ofi_mr			*mr[SMR_IOV_LIMIT];
-	struct iovec			src_iov[SMR_IOV_LIMIT];
-	size_t				src_iov_count;
-	struct ofi_mr			*src_mr[SMR_IOV_LIMIT];
-	struct iovec			comp_iov[SMR_IOV_LIMIT];
-	size_t				comp_iov_count;
-	struct ofi_mr			*comp_mr[SMR_IOV_LIMIT];
 	size_t				bytes_done;
-	size_t				tx_bytes_done;
 	void				*comp_ctx;
 	uint64_t			comp_flags;
 	int				sar_dir;
 	ssize_t				(*sar_copy_fn)(
 						struct smr_ep *ep,
 						struct smr_pend_entry *pend);
+};
+
+/*
+ * Pending entry of an atomic sent with SAR. The source and compare iovs live
+ * here, not in smr_pend_entry: every message above the inject size allocates
+ * a smr_pend_entry, and growing it slows those messages down. pend must be
+ * first, as the entry is freed through ofi_buf_free(pend).
+ */
+struct smr_atomic_pend {
+	struct smr_pend_entry		pend;
+	struct iovec			src_iov[SMR_IOV_LIMIT];
+	size_t				src_iov_count;
+	struct ofi_mr			*src_mr[SMR_IOV_LIMIT];
+	struct iovec			comp_iov[SMR_IOV_LIMIT];
+	size_t				comp_iov_count;
+	struct ofi_mr			*comp_mr[SMR_IOV_LIMIT];
+	size_t				tx_bytes_done;
 };
 
 struct smr_cmd_ctx {
