@@ -1811,18 +1811,43 @@ efa_xpu_cq_written(const struct efa_xpu_cq *c, uint32_t pos)
 }
 
 /**
- * efa_xpu_cq_written(), followed when true by a fence so nothing else in the
- * completion is read before the phase bit, or a wrapped ring returns the
- * previous pass's contents. It is a system fence because it orders against
- * the NIC's DMA.
+ * Order the reads that follow after the phase bits of the @n completions from
+ * @pos, which the caller saw written, so none of them returns what a wrapped
+ * ring held on the previous pass. It orders against the NIC's DMA, so it is at
+ * system scope. A system fence would also wait for this thread's last
+ * doorbell, a PCIe write no fence may have flushed yet (about 1 us on p5en);
+ * acquire loads of the phase bits order only what follows them.
  */
+FI_XPU_FUNC void
+efa_xpu_cq_acquire(const struct efa_xpu_cq *c, uint32_t pos, uint32_t n)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+	uint32_t k;
+
+	for (k = 0; k < n; k++) {
+		const uint8_t *flags = (const uint8_t *)
+			efa_xpu_cq_at(c, pos + k) +
+			offsetof(struct efa_io_cdesc_common, flags);
+
+		asm volatile("{ .reg .u16 v; ld.acquire.sys.u8 v, [%0]; }"
+			     : : "l"(flags) : "memory");
+	}
+#else
+	(void)c;
+	(void)pos;
+	(void)n;
+	EFA_XPU_FENCE_SYSTEM();
+#endif
+}
+
+/** efa_xpu_cq_written(), followed when true by efa_xpu_cq_acquire(). */
 FI_XPU_FUNC int
 efa_xpu_cq_ready(const struct efa_xpu_cq *c, uint32_t pos)
 {
 	if (!efa_xpu_cq_written(c, pos))
 		return 0;
 
-	EFA_XPU_FENCE_SYSTEM();
+	efa_xpu_cq_acquire(c, pos, 1);
 	return 1;
 }
 
@@ -1984,11 +2009,11 @@ efa_xpu_cq_fetch_lanes(const struct efa_xpu_cq *c, uint32_t pos,
  * fi_xpu_cq_readerr() claims it, so no overlapping read drops or skips it.
  *
  * The look-ahead reads the run out into @run as it goes: the phase bits of the
- * whole window at once, one fence, then the entries a few at a time, and the
- * run is checked from the copies, so the ring is read once. A reader that
- * loses the compare and swap drops its copies and looks again. The NIC does
- * not rewrite a slot until the ring wraps, which a CQ sized for its queues
- * never does.
+ * whole window at once, an acquire of those it saw written, then the entries
+ * a few at a time, and the run is checked from the copies, so the ring is read
+ * once. A reader that loses the compare and swap drops its copies and looks
+ * again. The NIC does not rewrite a slot until the ring wraps, which a CQ
+ * sized for its queues never does.
  *
  * Returns the run length with its first position in @base, or 0 with
  * @head_failed set if the read stopped at a failure. Both come from the one
@@ -2026,8 +2051,7 @@ efa_xpu_cq_claim_run(struct efa_xpu_cq *c, uint32_t want,
 			*head_failed = 0;
 			return 0;
 		}
-		/* Order the reads of the run after the phase bits. */
-		EFA_XPU_FENCE_SYSTEM();
+		efa_xpu_cq_acquire(c, cc, seen);
 		for (k = 0; k < seen; k += EFA_XPU_CQ_LANES)
 			efa_xpu_cq_fetch_lanes(c, cc + k, run + k, seen - k);
 
