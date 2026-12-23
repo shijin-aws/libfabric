@@ -78,3 +78,59 @@ int efa_test_xpu_fill_wq_attrs(void *sq_attr, void *rq_attr,
 	return -FI_EOPNOTSUPP;
 #endif
 }
+
+int efa_test_xpu_cq_publishers(struct fid_cq *cq_fid)
+{
+	struct efa_cq *cq = container_of(cq_fid, struct efa_cq, util_cq.cq_fid);
+
+	return cq->xpu.publishers;
+}
+
+const void *efa_test_xpu_qp_ctx(struct fid_ep *ep_fid, bool rq)
+{
+	struct efa_base_ep *base_ep =
+		container_of(ep_fid, struct efa_base_ep, util_ep.ep_fid);
+
+#if HAVE_EFA_DATA_PATH_DIRECT
+	return rq ? base_ep->qp->data_path_direct_qp.rq_xpu_ctx :
+		    base_ep->qp->data_path_direct_qp.sq_xpu_ctx;
+#else
+	(void) base_ep;
+	(void) rq;
+	return NULL;
+#endif
+}
+
+/* The flush list of the CQ read the tests stand in for. */
+static struct slist efa_test_xpu_flush;
+
+void efa_test_xpu_ep_update_wq_credit(struct fid_ep *ep_fid, bool rq,
+				      uint32_t slot)
+{
+	struct efa_base_ep *base_ep =
+		container_of(ep_fid, struct efa_base_ep, util_ep.ep_fid);
+
+	efa_xpu_ep_update_wq_credit(base_ep->xpu_state, rq, slot,
+				    &efa_test_xpu_flush);
+}
+
+void efa_test_xpu_set_cur_cqe(struct fid_cq *cq_fid, uint16_t req_id)
+{
+#if HAVE_EFA_DATA_PATH_DIRECT
+	static struct efa_io_cdesc_common cqe;
+	struct efa_cq *cq = container_of(cq_fid, struct efa_cq, util_cq.cq_fid);
+
+	cqe.req_id = req_id;
+	cq->ibv_cq.data_path_direct.cur_cqe = &cqe;
+#else
+	(void) cq_fid;
+	(void) req_id;
+#endif
+}
+
+/* End a CQ read: publish the done cursors it advanced. */
+void efa_test_xpu_cq_flush_done(struct fid_cq *cq_fid)
+{
+	(void) cq_fid;
+	efa_cq_xpu_flush_done(&efa_test_xpu_flush);
+}

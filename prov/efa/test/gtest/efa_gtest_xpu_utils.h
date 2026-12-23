@@ -66,6 +66,33 @@ int efa_test_xpu_fill_wq_attrs(void *sq_attr, void *rq_attr,
 			       const struct efa_test_xpu_wq_geometry *sq,
 			       const struct efa_test_xpu_wq_geometry *rq);
 
+/**
+ * @brief How many XPU endpoint queues a read of this CQ publishes a done
+ * cursor for.
+ */
+int efa_test_xpu_cq_publishers(struct fid_cq *cq);
+
+/**
+ * @brief The context table a host poll of the endpoint's QP reads for its send
+ * queue (@rq false) or receive queue (@rq true), or NULL.
+ */
+const void *efa_test_xpu_qp_ctx(struct fid_ep *ep, bool rq);
+
+/**
+ * @brief Count one consumed completion of ring slot @slot against an exported
+ * endpoint's send queue (@rq false) or receive queue (@rq true), as a host CQ
+ * read does.
+ */
+void efa_test_xpu_ep_update_wq_credit(struct fid_ep *ep, bool rq,
+				      uint32_t slot);
+void efa_test_xpu_cq_flush_done(struct fid_cq *cq);
+
+/**
+ * @brief Give a mocked CQ poll a current CQE carrying @req_id, which the
+ * done cursor accounting reads.
+ */
+void efa_test_xpu_set_cur_cqe(struct fid_cq *cq, uint16_t req_id);
+
 #ifdef __cplusplus
 }
 #endif

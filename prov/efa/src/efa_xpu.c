@@ -20,16 +20,27 @@
  * entry point below reports no XPU support.
  */
 /*
- * No resource is reported until its device calls exist. The sizes are those
- * of fi_av_lookup2() and fi_mr_get_xpu_desc() results.
+ * The resources whose device calls exist, where the direct data path they run
+ * on is in use. The sizes are those of fi_av_lookup2() and
+ * fi_mr_get_xpu_desc() results.
  */
 static int efa_xpu_ctx_query(struct fid_xpu_ctx *ctx,
 			     struct fi_xpu_ctx_attr *attr)
 {
+	struct efa_xpu_ctx *xctx;
+
 	if (!ctx || !attr)
 		return -FI_EINVAL;
 
+	xctx = container_of(ctx, struct efa_xpu_ctx, ctx);
 	attr->caps = 0;
+#if HAVE_EFA_DATA_PATH_DIRECT
+	if (efa_env.use_data_path_direct &&
+	    efa_device_support_data_path_direct(xctx->domain->device))
+		attr->caps = FI_XPU_CAP_EP;
+#else
+	(void) xctx;
+#endif
 	attr->av_addr_size = sizeof(struct efa_xpu_peer);
 	attr->mr_desc_size = sizeof(struct efa_xpu_desc);
 	return 0;
@@ -332,15 +343,355 @@ void efa_xpu_ep_state_destroy(struct efa_xpu_ep_state *state)
 	if (state->dev_ep)
 		efa_xpu_free(xctx, state->dev_ep);
 
+	if (state->wq_credit_host) {
+		efa_xpu_unimport(xctx, state->wq_credit_host);
+		free(state->wq_credit_host);
+	} else if (state->wq_credit_dev) {
+		ofi_hmem_dev_unregister(xctx->attr.iface,
+					state->wq_credit_handle);
+		efa_xpu_free(xctx, state->wq_credit_dev);
+	}
+
+	for (i = 0; i < 2; i++) {
+		if (state->ctx_table[i]) {
+			efa_xpu_unimport(xctx, state->ctx_table[i]);
+			free(state->ctx_table[i]);
+		}
+		free(state->ctx_slot_cnt[i]);
+	}
+
 	free(state);
 }
 
-/* Release what the endpoint's export took from the XPU. */
+/*
+ * Copy @nwords consecutive 32-bit host copies, starting at @src, to the
+ * WQ credit memory starting at byte offset @off, through the registration
+ * for host stores or straight to the host page. Called with the CQ's
+ * ep_list_lock held, so two readers never advance a host copy. A failed copy
+ * leaves the device waiting on a stale count, so it goes to the endpoint's
+ * EQ.
+ */
+static void efa_xpu_publish(struct efa_xpu_ep_state *state, size_t off,
+			    const uint32_t *src, size_t nwords)
+{
+	struct efa_xpu_ctx *xctx = container_of(state->xpu_ctx,
+						struct efa_xpu_ctx, ctx);
+	uint32_t *dst;
+	size_t i;
+	int ret;
+
+	if (state->wq_credit_host) {
+		dst = (uint32_t *) ((char *) state->wq_credit_host + off);
+		for (i = 0; i < nwords; i++)
+			__atomic_store_n(&dst[i], src[i], __ATOMIC_RELEASE);
+		return;
+	}
+
+	dst = (uint32_t *) ((char *) state->wq_credit_dev + off);
+	ret = ofi_hmem_dev_reg_copy_to_hmem(xctx->attr.iface,
+					    state->wq_credit_handle, dst, src,
+					    nwords * sizeof(uint32_t));
+	if (OFI_UNLIKELY(ret))
+		efa_base_ep_write_eq_error(state->base_ep, -ret,
+					   FI_EFA_ERR_OTHER);
+}
+
+/*
+ * Publish @wq_idx's done cursor, which the CQ read now ending has advanced,
+ * and take it off the read's flush list (see efa_cq_xpu_flush_done()).
+ */
+void efa_xpu_ep_publish_done(struct efa_xpu_ep_state *state, int wq_idx)
+{
+	/* The endpoint's other work queue: the RQ for the SQ, and back. */
+	int other_wq_idx = !wq_idx;
+
+	/*
+	 * The entry is still on the list, but earlier in this flush the other
+	 * queue's entry published both cursors in one copy and cleared it.
+	 */
+	if (!state->done_entry[wq_idx].listed)
+		return;
+	state->done_entry[wq_idx].listed = false;
+
+	/*
+	 * The SQ and RQ cursors are adjacent words at offset 0. When the
+	 * endpoint has one CQ for both queues, a read that advanced both
+	 * finds both entries listed, and one copy of the two words publishes
+	 * both, saving a PCIe write. When the queues have separate CQs,
+	 * this read advanced only this queue and copies only its word; the
+	 * other word belongs to the other CQ's reads, which hold another lock,
+	 * and copying it could publish a stale value.
+	 */
+	if (state->done_entry[other_wq_idx].listed &&
+	    state->cq[other_wq_idx] == state->cq[wq_idx]) {
+		state->done_entry[other_wq_idx].listed = false;
+		efa_xpu_publish(state, 0, state->done, 2);
+		return;
+	}
+
+	efa_xpu_publish(state, wq_idx * sizeof(uint32_t), &state->done[wq_idx],
+			1);
+}
+
+/*
+ * Update the WQ credit of @wq_idx (0: SQ, 1: RQ) for a CQE a host CQ read
+ * consumed, whose ring slot is @slot: both the queue's slot count and its done
+ * cursor.
+ * The slot count, where the queue has a context table, is published at once:
+ * the context is already out of the table, so the slot may be reused. The
+ * done cursor goes on the read's list @flush and is published once per read.
+ */
+void efa_xpu_ep_update_wq_credit(struct efa_xpu_ep_state *state, int wq_idx,
+				 uint32_t slot, struct slist *flush)
+{
+	if (state->ctx_slot_cnt[wq_idx]) {
+		state->ctx_slot_cnt[wq_idx][slot]++;
+		efa_xpu_publish(state, state->ctx_slot_off[wq_idx] +
+				slot * sizeof(uint32_t),
+				&state->ctx_slot_cnt[wq_idx][slot], 1);
+	}
+
+	state->done[wq_idx]++;
+	if (!state->done_entry[wq_idx].listed) {
+		state->done_entry[wq_idx].listed = true;
+		slist_insert_tail(&state->done_entry[wq_idx].entry, flush);
+	}
+}
+
+/*
+ * Point the host poll of the QP's work queue @wq_idx (0: SQ, 1: RQ) at a
+ * context table, or at none. Under the CQ locks, which the host poll holds.
+ */
+static void efa_xpu_qp_set_ctx(struct efa_base_ep *base_ep, int wq_idx,
+			       const uint64_t *ctx)
+{
+	struct efa_data_path_direct_qp *dqp = &base_ep->qp->data_path_direct_qp;
+	const uint64_t **slot = !wq_idx ?
+				&dqp->sq_xpu_ctx : &dqp->rq_xpu_ctx;
+
+	efa_cq_lock_ep_list(base_ep);
+	*slot = ctx;
+	base_ep->qp->has_xpu_ctx = dqp->sq_xpu_ctx || dqp->rq_xpu_ctx;
+	efa_cq_unlock_ep_list(base_ep);
+}
+
+/*
+ * Give the queues whose descriptors cannot carry the context a context table:
+ * always the RQ (16-bit request ID), and the SQ when !@support_sq_req_id_64.
+ * A post stores the context at its slot and puts the slot in the request ID;
+ * the completion takes it back out. One 8-byte entry per ring slot; the 16-bit
+ * request ID limits the ring to 64Ki entries.
+ *
+ * The table is a host page mapped for the device, where the host CQ read
+ * finds it (device stores are posted PCIe writes, coherent for the host poll).
+ * Completions can return out of order, so a poster also checks a per-slot
+ * count of consumed completions before reusing an entry
+ * (efa_xpu_wq_slot_free()); the counts share the WQ credit memory with the
+ * done cursors (efa_xpu_ep_wq_credit_setup()).
+ */
+static int efa_xpu_ep_ctx_setup(struct efa_xpu_ctx *xctx,
+				struct efa_base_ep *base_ep,
+				struct efa_xpu_ep_state *state,
+				struct efa_xpu_ep *h_ep,
+				bool support_sq_req_id_64)
+{
+	struct efa_xpu_wq *wq[2] = { &h_ep->sq, &h_ep->rq };
+	bool need_ctx_table[2] = { !support_sq_req_id_64, true };
+	size_t page = ofi_get_page_size();
+	int i, ret;
+
+	for (i = 0; i < 2; i++) {
+		uint32_t entries = wq[i]->queue_mask + 1;
+		size_t ctx_table_size = (size_t) entries * sizeof(uint64_t);
+		void *dev = NULL;
+
+		if (!need_ctx_table[i])
+			continue;
+
+		if (entries > (1u << 16)) {
+			EFA_WARN(FI_LOG_EP_CTRL,
+				 "XPU queue %d of %u entries is too deep for a "
+				 "16-bit request ID to name its slots\n", i,
+				 entries);
+			return -FI_EOPNOTSUPP;
+		}
+
+		ctx_table_size = ofi_get_aligned_size(ctx_table_size, page);
+		ret = ofi_memalign(&state->ctx_table[i], page, ctx_table_size);
+		if (ret)
+			return -FI_ENOMEM;
+		memset(state->ctx_table[i], 0, ctx_table_size);
+		ret = efa_xpu_import(xctx, state->ctx_table[i], ctx_table_size,
+				     FI_XPU_IMPORT_DEVICEMAP, &dev);
+		if (ret) {
+			free(state->ctx_table[i]);
+			state->ctx_table[i] = NULL;
+			return ret;
+		}
+		efa_xpu_qp_set_ctx(base_ep, i, state->ctx_table[i]);
+		wq[i]->ctx = dev;
+	}
+
+	return 0;
+}
+
+/*
+ * Give the endpoint's queues their WQ credit memory, which the host CQ read
+ * publishes to: device memory registered for host stores (gdrcopy for CUDA),
+ * so waiting posters read locally; failing that, a host page mapped for the
+ * device, read by a poster only when its cached view says the queue is full.
+ * If neither works the export fails: every exported queue has a done cursor.
+ *
+ * Depths are the endpoint's advertised ones, so a CQ sized for tx + rx depth
+ * cannot overflow. A post gets -FI_EAGAIN until descriptors older than the
+ * depth complete, and only those older than the staging limit are known to
+ * be rung (efa_xpu_wq_room()), so a staging limit not below the depth is
+ * lowered to half the depth.
+ *
+ * Queues with a context table also get slot counts here, after the cursors,
+ * so a late completion's context is not overwritten.
+ */
+static int efa_xpu_ep_wq_credit_setup(struct efa_xpu_ctx *xctx,
+				      struct efa_base_ep *base_ep,
+				      struct efa_xpu_ep_state *state,
+				      struct efa_xpu_ep *h_ep)
+{
+	struct efa_cq *cq[2];		/* sq, rq */
+	struct efa_xpu_wq *wq[2] = { &h_ep->sq, &h_ep->rq };
+	uint32_t depth[2];		/* sq, rq */
+	bool slots = false;
+	size_t page = ofi_get_page_size();
+	size_t size = 64;	/* the cursors, then the slot counts */
+	void *dev = NULL, *zero;
+	int i, ret;
+
+	/* Never NULL: an enabled endpoint is bound to at least one CQ. */
+	efa_base_ep_get_qp_cqs(base_ep, &cq[0], &cq[1]);
+	/*
+	 * Use the advertised depths (what the QP was created with and what
+	 * applications size CQs from), not the possibly larger rings, or a
+	 * kernel could overflow a CQ sized for tx + rx depth.
+	 */
+	depth[0] = MIN(h_ep->sq.queue_mask + 1,
+		       (uint32_t) efa_base_ep_get_tx_pool_size(base_ep));
+	depth[1] = MIN(h_ep->rq.queue_mask + 1,
+		       (uint32_t) efa_base_ep_get_rx_pool_size(base_ep));
+
+	/*
+	 * Ringing early is always safe, so a queue whose depth is within its
+	 * staging limit (max_batch) rings at least every half queue.
+	 */
+	for (i = 0; i < 2; i++) {
+		if (depth[i] <= wq[i]->max_batch)
+			wq[i]->max_batch = depth[i] / 2;
+
+		if (state->ctx_table[i]) {
+			uint32_t entries = wq[i]->queue_mask + 1;
+
+			state->ctx_slot_cnt[i] = calloc(entries,
+							sizeof(uint32_t));
+			if (!state->ctx_slot_cnt[i])
+				return -FI_ENOMEM;
+			state->ctx_slot_off[i] = size;
+			size += ofi_get_aligned_size(entries * sizeof(uint32_t),
+						     64);
+			slots = true;
+		}
+	}
+	zero = calloc(1, size);
+	if (!zero)
+		return -FI_ENOMEM;
+	ret = efa_xpu_alloc(xctx, size, 64, 0, &dev, NULL, NULL);
+	if (!ret)
+		ret = ofi_copy_to_hmem(xctx->attr.iface, xctx->attr.device,
+				       dev, zero, size);
+	free(zero);
+	if (!ret)
+		ret = ofi_hmem_dev_register(xctx->attr.iface, dev, size,
+					    &state->wq_credit_handle);
+	if (!ret) {
+		state->wq_credit_dev = dev;
+	} else {
+		if (dev)
+			efa_xpu_free(xctx, dev);
+		dev = NULL;
+
+		size = ofi_get_aligned_size(size, page);
+		ret = ofi_memalign(&state->wq_credit_host, page, size);
+		if (!ret) {
+			memset(state->wq_credit_host, 0, size);
+			ret = efa_xpu_import(xctx, state->wq_credit_host, size,
+					     FI_XPU_IMPORT_DEVICEMAP, &dev);
+		}
+		if (ret) {
+			free(state->wq_credit_host);
+			state->wq_credit_host = NULL;
+			EFA_WARN(FI_LOG_EP_CTRL,
+				 "no device memory for the XPU done cursors%s: "
+				 "%d\n", slots ? " and slot counts" : "", ret);
+			return ret;
+		}
+		state->wq_credit_dev = dev;
+	}
+
+	for (i = 0; i < 2; i++) {
+		if (state->ctx_slot_cnt[i])
+			wq[i]->slot_done = (uint32_t *)
+				((char *) state->wq_credit_dev +
+				 state->ctx_slot_off[i]);
+		wq[i]->done = (uint32_t *) state->wq_credit_dev + i;
+		wq[i]->depth = depth[i];
+		wq[i]->done_seen = 0;
+	}
+
+	/*
+	 * Start publishing under the CQs' lock, so a read in progress never
+	 * sees half of it.
+	 */
+	efa_cq_lock_ep_list(base_ep);
+	for (i = 0; i < 2; i++) {
+		state->done_entry[i].state = state;
+		state->done_entry[i].wq_idx = i;
+		state->cq[i] = cq[i];
+		cq[i]->xpu.publishers++;
+		cq[i]->ibv_cq.need_xpu_publish = true;
+	}
+	efa_cq_unlock_ep_list(base_ep);
+	return 0;
+}
+
+/*
+ * Release the endpoint's XPU state, first taking it out of reach of a host CQ
+ * read that may be using it.
+ */
 void efa_xpu_ep_detach(struct efa_base_ep *base_ep)
 {
 	struct efa_xpu_ep_state *state = base_ep->xpu_state;
+	int i;
 
+	if (!state)
+		return;
+
+	efa_cq_lock_ep_list(base_ep);
+	for (i = 0; i < 2; i++) {
+		struct efa_cq *cq = state->cq[i];
+
+		if (!cq)
+			continue;
+		cq->xpu.publishers--;
+		cq->ibv_cq.need_xpu_publish = cq->xpu.publishers > 0;
+		state->cq[i] = NULL;
+	}
 	base_ep->xpu_state = NULL;
+	efa_cq_unlock_ep_list(base_ep);
+
+	/* Take the context tables out of the host poll's reach before they are
+	 * freed. */
+	for (i = 0; i < 2; i++) {
+		if (state->ctx_table[i] && base_ep->qp)
+			efa_xpu_qp_set_ctx(base_ep, i, NULL);
+	}
+
 	efa_xpu_ep_state_destroy(state);
 }
 
@@ -396,6 +747,7 @@ int efa_ep_export_xpu(struct fid_ep *ep, uint64_t flags,
 		struct efadv_wq_attr qp_sq_attr = {0};
 		struct efadv_wq_attr qp_rq_attr = {0};
 		struct efa_xpu_ep h_ep = {0};
+		bool support_sq_req_id_64;
 
 		if (!base_ep->qp || !base_ep->qp->ibv_qp)
 			return -FI_EINVAL;
@@ -420,10 +772,33 @@ int efa_ep_export_xpu(struct fid_ep *ep, uint64_t flags,
 				 "efadv_query_qp_wqs failed: %d\n", ret);
 			return (ret == EOPNOTSUPP) ? -FI_EOPNOTSUPP : -FI_EINVAL;
 		}
+		/* EFA creates every QP with a send and a receive queue. */
+		if (!qp_sq_attr.num_entries || !qp_sq_attr.buffer ||
+		    !qp_rq_attr.num_entries || !qp_rq_attr.buffer) {
+			EFA_WARN(FI_LOG_EP_CTRL,
+				 "QP has no send or receive queue\n");
+			return -FI_EINVAL;
+		}
+
+		/*
+		 * With 64-bit SQ request IDs (device support and
+		 * FI_EFA_USE_SQ_REQ_ID_64_BIT, which the host path also
+		 * follows), a device WQE carries the context in its request ID.
+		 * Otherwise the 16-bit ID carries the SQ slot and the context
+		 * goes in a context table (efa_xpu_ep_ctx_setup()).
+		 */
+#if HAVE_EFADV_WQ_ATTR_CAPS
+		support_sq_req_id_64 =
+			(qp_sq_attr.caps & EFADV_WQ_CAPS_64_BIT_REQ_ID) &&
+			efa_env.use_sq_req_id_64_bit;
+#else
+		support_sq_req_id_64 = false;
+#endif
 
 		state = efa_xpu_ep_state_create(fid_ctx);
 		if (!state)
 			return -FI_ENOMEM;
+		state->base_ep = base_ep;
 
 		/*
 		 * Device-side EP state: plain device memory read only by the
@@ -452,19 +827,26 @@ int efa_ep_export_xpu(struct fid_ep *ep, uint64_t flags,
 		h_ep.sq.released = 0;
 		h_ep.sq.db_rung = 0;
 		h_ep.sq.init_phase = 0;
+		/*
+		 * A 16-bit request ID carries the QP generation above the slot
+		 * bits, so a host CQ read can drop completions of an earlier QP
+		 * with the same number
+		 * (efa_data_path_direct_is_valid_wrid_qp_gen()).
+		 */
+		h_ep.sq.shifted_gen =
+			base_ep->qp->data_path_direct_qp.sq.wq.shifted_gen;
 
 		/* RQ geometry */
-		if (qp_rq_attr.num_entries) {
-			h_ep.rq.queue_mask = qp_rq_attr.num_entries - 1;
-			h_ep.rq.queue_size_shift =
-				__builtin_ctz(qp_rq_attr.num_entries);
-			h_ep.rq.max_batch = qp_rq_attr.max_batch;
-			h_ep.rq.entry_size = qp_rq_attr.entry_size;
-			h_ep.rq.pc = 0;
-			h_ep.rq.released = 0;
-			h_ep.rq.db_rung = 0;
-			h_ep.rq.init_phase = 0;
-		}
+		h_ep.rq.queue_mask = qp_rq_attr.num_entries - 1;
+		h_ep.rq.queue_size_shift = __builtin_ctz(qp_rq_attr.num_entries);
+		h_ep.rq.max_batch = qp_rq_attr.max_batch;
+		h_ep.rq.entry_size = qp_rq_attr.entry_size;
+		h_ep.rq.pc = 0;
+		h_ep.rq.released = 0;
+		h_ep.rq.db_rung = 0;
+		h_ep.rq.init_phase = 0;
+		h_ep.rq.shifted_gen =
+			base_ep->qp->data_path_direct_qp.rq.wq.shifted_gen;
 
 		/*
 		 * Map the SQ ring buffer (BAR MMIO) into device-accessible
@@ -511,8 +893,8 @@ int efa_ep_export_xpu(struct fid_ep *ep, uint64_t flags,
 			h_ep.sq.db = (uint32_t *) sq_db_dev;
 		}
 
-		/* Map RQ buffer (host RAM) and doorbell (BAR MMIO) if present. */
-		if (qp_rq_attr.buffer) {
+		/* Map the RQ buffer (host RAM) and doorbell (BAR MMIO). */
+		{
 			void *rq_buf_dev = NULL;
 			void *rq_db_dev = NULL;
 
@@ -545,6 +927,15 @@ int efa_ep_export_xpu(struct fid_ep *ep, uint64_t flags,
 			h_ep.rq.db = (uint32_t *) rq_db_dev;
 		}
 
+		ret = efa_xpu_ep_ctx_setup(xctx, base_ep, state, &h_ep,
+					   support_sq_req_id_64);
+		if (ret)
+			goto err_destroy_state;
+
+		ret = efa_xpu_ep_wq_credit_setup(xctx, base_ep, state, &h_ep);
+		if (ret)
+			goto err_destroy_state;
+
 		/* Transfer the fully-populated host struct to device memory. */
 		ret = ofi_copy_to_hmem(xctx->attr.iface, xctx->attr.device,
 				       dev_ep, &h_ep, sizeof(h_ep));
@@ -565,7 +956,15 @@ int efa_ep_export_xpu(struct fid_ep *ep, uint64_t flags,
 		return FI_SUCCESS;
 
 err_destroy_state:
-		efa_xpu_ep_state_destroy(state);
+		/*
+		 * Nothing leaks: detach frees all of the state, as closing the
+		 * endpoint does. It is not just destroyed because the setup may
+		 * already have put the context tables in the QP, where a host
+		 * CQ read takes completion contexts from, and detach takes them
+		 * out first.
+		 */
+		base_ep->xpu_state = state;
+		efa_xpu_ep_detach(base_ep);
 		return ret;
 	}
 #else
@@ -597,6 +996,15 @@ void efa_xpu_ep_state_destroy(struct efa_xpu_ep_state *state)
 void efa_xpu_ep_detach(struct efa_base_ep *base_ep)
 {
 	base_ep->xpu_state = NULL;
+}
+
+void efa_xpu_ep_update_wq_credit(struct efa_xpu_ep_state *state, int wq_idx,
+				 uint32_t slot, struct slist *flush)
+{
+}
+
+void efa_xpu_ep_publish_done(struct efa_xpu_ep_state *state, int wq_idx)
+{
 }
 
 #endif /* HAVE_EFA_DATA_PATH_DIRECT */
