@@ -24,7 +24,8 @@ struct efa_domain;
 
 /*
  * Per-endpoint XPU state. Holds what fi_ep_export_xpu() obtained from the XPU
- * so that closing the endpoint gives it back.
+ * so that closing the endpoint gives it back. Per-queue arrays hold the SQ,
+ * then the RQ.
  */
 struct efa_xpu_ep_state {
 	struct fid_xpu_ctx *xpu_ctx;
@@ -32,6 +33,10 @@ struct efa_xpu_ep_state {
 	/* Host addresses of the queue regions mapped for the device. */
 	void *imported[EFA_XPU_EP_MAX_IMPORTS];
 	size_t imported_cnt;
+
+	/* The context tables (see efa_xpu_ep_ctx_setup()), host pages mapped
+	 * for the device. */
+	void *ctx_table[2];
 };
 
 /*
