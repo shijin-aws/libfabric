@@ -849,7 +849,65 @@ TEST_F(EfaXpuExportTest, ctx_close_waits_for_the_counter_opened_with_it)
 	xpu_ctx = nullptr;
 }
 
-   TEST_F(EfaXpuExportTest, xpu_cntr_open_without_context_returns_einval)
+TEST_F(EfaXpuExportTest, cntr_export_rejects_null_handle)
+{
+	struct fi_cntr_attr cntr_attr = {};
+
+	ASSERT_EQ(fi_cntr_open(resource.domain, &cntr_attr, &cntr, NULL), 0);
+	EXPECT_EQ(fi_cntr_export_xpu(cntr, 0, nullptr), -FI_EINVAL);
+}
+
+/* A counter opened without FI_XPU has no device-side values to export. */
+TEST_F(EfaXpuExportTest, cntr_export_without_xpu_state_returns_enodata)
+{
+	struct fi_cntr_attr cntr_attr = {};
+	struct fid_xpu_cntr xpu_cntr = {};
+
+	ASSERT_EQ(fi_cntr_open(resource.domain, &cntr_attr, &cntr, NULL), 0);
+	EXPECT_EQ(fi_cntr_export_xpu(cntr, 0, &xpu_cntr), -FI_ENODATA);
+	EXPECT_EQ(xpu_cntr.fid.prov_ctx, 0u);
+	EXPECT_TRUE(g_xpu.live.empty());
+}
+
+TEST_F(EfaXpuExportTest, cntr_export_publishes_counter_pointers)
+{
+	struct fi_cntr_attr cntr_attr = {};
+	struct fid_xpu_cntr xpu_cntr = {}, again = {};
+	struct efa_xpu_cntr *dev_cntr;
+	void *value_dev, *err_dev;
+	unsigned allocs;
+
+	value_dev = xpu_test_device_alloc(sizeof(uint64_t));
+	err_dev = xpu_test_device_alloc(sizeof(uint64_t));
+	ASSERT_NE(value_dev, nullptr);
+	ASSERT_NE(err_dev, nullptr);
+
+	ASSERT_EQ(fi_cntr_open(resource.domain, &cntr_attr, &cntr, NULL), 0);
+	ASSERT_EQ(efa_test_xpu_install_cntr_state(cntr, xpu_ctx, value_dev,
+						  err_dev),
+		  0);
+
+	ASSERT_EQ(fi_cntr_export_xpu(cntr, 0, &xpu_cntr), 0);
+
+	EXPECT_EQ(xpu_cntr.fid.fclass, (uint32_t) FI_CLASS_CNTR);
+	EXPECT_EQ(xpu_cntr.fid.prov_id, (uint32_t) FI_XPU_PROV_EFA);
+	ASSERT_NE(xpu_cntr.fid.prov_ctx, 0u);
+
+	dev_cntr = (struct efa_xpu_cntr *) (uintptr_t) xpu_cntr.fid.prov_ctx;
+	EXPECT_EQ(dev_cntr->version, fi_version());
+	EXPECT_TRUE(FI_VERSION_GE(dev_cntr->version, EFA_XPU_VERSION_MIN));
+	EXPECT_EQ((void *) dev_cntr->value, value_dev);
+	EXPECT_EQ((void *) dev_cntr->err_value, err_dev);
+
+	/* Exported once: a second call hands back the same handle. */
+	allocs = g_xpu.alloc_calls;
+	ASSERT_EQ(fi_cntr_export_xpu(cntr, 0, &again), 0);
+	EXPECT_EQ(again.fid.prov_ctx, xpu_cntr.fid.prov_ctx);
+	EXPECT_EQ(g_xpu.alloc_calls, allocs);
+	EXPECT_EQ(g_xpu.free_calls, 0u);
+}
+
+TEST_F(EfaXpuExportTest, xpu_cntr_open_without_context_returns_einval)
 {
 	struct fi_cntr_attr attr = {};
 
