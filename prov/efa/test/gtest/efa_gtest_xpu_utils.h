@@ -93,6 +93,14 @@ void efa_test_xpu_cq_flush_done(struct fid_cq *cq);
  */
 void efa_test_xpu_set_cur_cqe(struct fid_cq *cq, uint16_t req_id);
 
+/**
+ * @brief Give a counter the XPU state an FI_XPU open would, with value_dev and
+ * err_dev as its values. The state takes ownership of both buffers.
+ */
+int efa_test_xpu_install_cntr_state(struct fid_cntr *cntr,
+				    struct fid_xpu_ctx *ctx, void *value_dev,
+				    void *err_dev);
+
 #ifdef __cplusplus
 }
 #endif

@@ -23,11 +23,13 @@ static uint32_t efa_test_bcast(struct efa_xpu_group *g, uint32_t val);
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <functional>
 #include <map>
 #include <set>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 static std::vector<uint32_t> g_bcast_log;
@@ -89,6 +91,8 @@ struct XpuHostOps {
 	std::map<void *, void *> shifted;
 	int alloc_error = 0;
 	int import_error = 0;
+	/* fd alloc hands back, for a dmabuf the NIC must then refuse. */
+	int alloc_fd = -1;
 	/* Bytes to offset what alloc returns by, to break the alignment asked
 	 * for. */
 	size_t misalign = 0;
@@ -110,6 +114,7 @@ struct XpuHostOps {
 		free_all();
 		alloc_error = 0;
 		import_error = 0;
+		alloc_fd = -1;
 		misalign = 0;
 		alloc_calls = 0;
 		import_calls = 0;
@@ -152,7 +157,7 @@ int xpu_test_alloc(uint64_t device, uint64_t size, uint64_t alignment,
 		*addr = buf;
 	}
 	if (fd)
-		*fd = -1;
+		*fd = g_xpu.alloc_fd;
 	if (offset)
 		*offset = 0;
 	return 0;
@@ -819,6 +824,79 @@ TEST_F(EfaXpuExportTest, endpoint2_rejects_unsupported_flags)
 		  -FI_EBADFLAGS);
 	EXPECT_EQ(ep, nullptr);
 }
+
+/* The context stays open until a counter opened with it is closed. */
+TEST_F(EfaXpuExportTest, ctx_close_waits_for_the_counter_opened_with_it)
+{
+	struct fi_cntr_attr cntr_attr = {};
+	void *value_dev, *err_dev;
+
+	value_dev = xpu_test_device_alloc(sizeof(uint64_t));
+	err_dev = xpu_test_device_alloc(sizeof(uint64_t));
+	ASSERT_NE(value_dev, nullptr);
+	ASSERT_NE(err_dev, nullptr);
+	ASSERT_EQ(fi_cntr_open(resource.domain, &cntr_attr, &cntr, NULL), 0);
+	ASSERT_EQ(efa_test_xpu_install_cntr_state(cntr, xpu_ctx, value_dev,
+						  err_dev),
+		  0);
+
+	ASSERT_EQ(fi_close(&resource.ep->fid), 0);
+	resource.ep = nullptr;
+	EXPECT_EQ(fi_close(&xpu_ctx->fid), -FI_EBUSY);
+	ASSERT_EQ(fi_close(&cntr->fid), 0);
+	cntr = nullptr;
+	EXPECT_EQ(fi_close(&xpu_ctx->fid), 0);
+	xpu_ctx = nullptr;
+}
+
+   TEST_F(EfaXpuExportTest, xpu_cntr_open_without_context_returns_einval)
+{
+	struct fi_cntr_attr attr = {};
+
+	attr.flags = FI_XPU;
+	EXPECT_EQ(fi_cntr_open(resource.domain, &attr, &cntr, NULL),
+		  -FI_EINVAL);
+	EXPECT_EQ(cntr, nullptr);
+	EXPECT_EQ(g_xpu.alloc_calls, 0u);
+}
+
+#if HAVE_EFADV_CREATE_COMP_CNTR
+/* Every failed open gives back what it allocated and its context reference. */
+TEST_F(EfaXpuExportTest, xpu_cntr_open_failures_release_both_values)
+{
+	struct fi_cntr_attr attr = {};
+	int fd;
+
+	attr.flags = FI_XPU;
+	attr.xpu_ctx = xpu_ctx;
+
+	g_xpu.alloc_error = -FI_ENOMEM;
+	EXPECT_EQ(fi_cntr_open(resource.domain, &attr, &cntr, NULL),
+		  -FI_ENOMEM);
+	g_xpu.alloc_error = 0;
+
+	/* An allocation without a dmabuf fd is refused. */
+	EXPECT_EQ(fi_cntr_open(resource.domain, &attr, &cntr, NULL),
+		  -FI_EINVAL);
+
+	/* Both values allocated, then the NIC refuses the fd. */
+	fd = open("/dev/null", O_RDONLY);
+	ASSERT_GE(fd, 0);
+	g_xpu.alloc_fd = fd;
+	EXPECT_NE(fi_cntr_open(resource.domain, &attr, &cntr, NULL), 0);
+	g_xpu.alloc_fd = -1;
+	close(fd);
+
+	EXPECT_EQ(cntr, nullptr);
+	EXPECT_EQ(g_xpu.alloc_calls, 4u);
+	EXPECT_TRUE(g_xpu.live.empty());
+
+	ASSERT_EQ(fi_close(&resource.ep->fid), 0);
+	resource.ep = nullptr;
+	EXPECT_EQ(fi_close(&xpu_ctx->fid), 0);
+	xpu_ctx = nullptr;
+}
+#endif
 
 /*
  * The device struct is allocated before the rings are mapped, so a failure to
