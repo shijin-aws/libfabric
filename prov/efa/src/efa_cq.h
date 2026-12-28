@@ -55,7 +55,7 @@ struct efa_ibv_cq_poll_list_entry {
  * FI_XPU, and the XPU endpoint queues a host read publishes WQ credit for.
  */
 struct efa_cq_xpu {
-	/* The device-resident ring; NULL for a host-read CQ. */
+	/* The device-resident ring and its export; NULL for a host-read CQ. */
 	struct efa_xpu_cq_state *state;
 	enum fi_cq_format format;
 	/* Queues publishing through the CQ. Changed under ep_list_lock. */

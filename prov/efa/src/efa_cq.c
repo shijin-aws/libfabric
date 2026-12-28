@@ -1079,7 +1079,8 @@ struct fi_ops_cq efa_cq_bypass_util_cq_ops = {
 	.sread = efa_cq_sread,
 	.sreadfrom = efa_cq_sreadfrom,
 	.signal = efa_cq_signal,
-	.strerror = efa_cq_strerror
+	.strerror = efa_cq_strerror,
+	.export_xpu = efa_cq_export_xpu,
 };
 
 /*
@@ -1095,7 +1096,8 @@ static struct fi_ops_cq efa_cq_xpu_ops = {
 	.sread = fi_no_cq_sread,
 	.sreadfrom = fi_no_cq_sreadfrom,
 	.signal = fi_no_cq_signal,
-	.strerror = efa_cq_strerror
+	.strerror = efa_cq_strerror,
+	.export_xpu = efa_cq_export_xpu,
 };
 
 /* CQ ops with util readfrom/readerr that stages cqes and increments counters during cq read */
@@ -1107,7 +1109,8 @@ struct fi_ops_cq efa_cq_ops = {
 	.sread = efa_cq_sread,
 	.sreadfrom = efa_cq_sreadfrom,
 	.signal = efa_cq_signal,
-	.strerror = efa_cq_strerror
+	.strerror = efa_cq_strerror,
+	.export_xpu = efa_cq_export_xpu,
 };
 
 void efa_cq_progress(struct util_cq *cq)
@@ -1435,7 +1438,7 @@ int efa_cq_open(struct fid_domain *domain_fid, struct fi_cq_attr *attr,
 		efa_cq_init_attr.ext_mem_dmabuf.length = buf_size;
 		efa_cq_init_attr.ext_mem_dmabuf.buffer = gpu_ptr;
 
-		/* The ring and a reference on the context, until close. */
+		/* Store XPU state for later fi_cq_export_xpu(). */
 		cq->xpu.state = efa_xpu_cq_state_create(attr->xpu_ctx);
 		if (!cq->xpu.state) {
 			efa_xpu_put_fd(xctx, xpu_dmabuf_fd);

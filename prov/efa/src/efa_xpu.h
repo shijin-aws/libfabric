@@ -50,8 +50,9 @@ struct efa_xpu_ep_state {
 	size_t imported_cnt;
 
 	/*
-	 * The CQ each queue reports to, whose host reads publish the queue's
-	 * WQ credit. NULL until publishing starts.
+	 * The host-read CQ each queue reports to, whose host reads publish the
+	 * queue's WQ credit. NULL until publishing starts, and for a queue the
+	 * device reads (dev_cq).
 	 */
 	struct efa_cq *cq[EFA_XPU_WQ_CNT];
 	/* The endpoint, whose EQ gets an error if publishing fails. */
@@ -109,12 +110,49 @@ struct efa_xpu_ep_state {
 	/* The context tables (see efa_xpu_ep_ctx_setup()), host pages mapped
 	 * for the device. */
 	void *ctx_table[EFA_XPU_WQ_CNT];
+
+	/*
+	 * Device-read queues (on a CQ opened with FI_XPU), whose WQ credit the
+	 * device CQ read advances through the CQ's QP map instead.
+	 */
+	/* Slot counts of a device-read queue with a context table. */
+	void *slot_dev[EFA_XPU_WQ_CNT];
+	/* Context table of a device-read queue, in device memory. */
+	void *ctx_table_on_dev[EFA_XPU_WQ_CNT];
+	/*
+	 * Done cursor of a device-read queue. One allocation per queue so
+	 * each can outlive the endpoint on its own CQ (efa_xpu_cq_retire()).
+	 */
+	void *ddone_dev[EFA_XPU_WQ_CNT];
+	/* Ring slots - 1 of each queue, for its QP map row. */
+	uint32_t queue_mask[EFA_XPU_WQ_CNT];
+	/* The device-read CQ each queue reports to, or NULL. */
+	struct efa_cq *dev_cq[EFA_XPU_WQ_CNT];
+	/* The QP number the endpoint's QP map rows name. */
+	uint32_t qpn;
 };
 
 /* Per-CQ XPU state */
 struct efa_xpu_cq_state {
 	struct fid_xpu_ctx *xpu_ctx;
 	void *cq_buf_dev;
+	/* Device-side descriptor handed out by fi_cq_export_xpu() */
+	void *dev_cq;
+	/*
+	 * QP map through which a device read finds each QP's done cursors and
+	 * context tables, and its host copy (struct efa_xpu_cq_qp). Rows are
+	 * added at fi_ep_export_xpu() and removed at endpoint close
+	 * (efa_xpu_cq_map_insert()).
+	 */
+	void *qp_map_dev;
+	void *qp_map_host;
+	/*
+	 * Device memory of closed endpoints still reachable through cleared
+	 * rows; freed when the CQ closes.
+	 */
+	void **retired;
+	size_t retired_cnt;
+	size_t retired_cap;
 };
 
 /*
@@ -132,13 +170,15 @@ struct efa_xpu_ctx {
 };
 
 /*
- * Export implementations. The caller allocates struct fid_xpu_ep; the
- * provider fills fclass, prov_id and prov_ctx: the device address of the
- * provider state (struct efa_xpu_ep, allocated via the XPU memory ops), which
- * device-side dispatch uses.
+ * Export implementations. The caller allocates struct fid_xpu_ep/cq;
+ * the provider fills fclass, prov_id and prov_ctx: the device address of the
+ * provider state (struct efa_xpu_ep/cq, allocated via the XPU memory
+ * ops), which device-side dispatch uses.
  */
 int efa_ep_export_xpu(struct fid_ep *ep, uint64_t flags,
                       struct fid_xpu_ep *xpu_ep);
+int efa_cq_export_xpu(struct fid_cq *cq, uint64_t flags,
+                      struct fid_xpu_cq *xpu_cq);
 
 /* Domain op: create XPU context */
 int efa_xpu_ctx_open(struct fid_domain *domain, struct fi_xpu_attr *attr,

@@ -403,6 +403,15 @@ class EfaXpuExportTest : public Test
 	}
 };
 
+/* A CQ the host reads has no device ring to export. */
+TEST_F(EfaXpuExportTest, cq_export_of_a_host_read_cq_is_refused)
+{
+	struct fid_xpu_cq xpu_cq = {};
+
+	ASSERT_NE(resource.cq, nullptr);
+	EXPECT_EQ(fi_cq_export_xpu(resource.cq, FI_XPU, &xpu_cq), -FI_ENODATA);
+}
+
 /*
  * Without the send queue's 64-bit request ID a kernel's work request cannot
  * carry its context, so the send queue gets a context table, as the receive
@@ -716,6 +725,103 @@ TEST_F(EfaXpuExportTest, ep_export_twice_returns_the_same_handle)
 }
 
 /*
+ * A CQ opened for an XPU is read on the device, which advances the queues'
+ * cursors itself, so they live in plain device memory and nothing on the host
+ * publishes them.
+ */
+TEST_F(EfaXpuExportTest, ep_export_with_an_xpu_cq_bounds_queues_on_the_device)
+{
+	struct fid_xpu_ep xpu_ep = {};
+	struct efa_xpu_ep *dev_ep;
+	void *cq_buf;
+
+	cq_buf = xpu_test_device_alloc(XPU_TEST_CQ_ENTRIES *
+				       XPU_TEST_CQ_ENTRY_SIZE);
+	ASSERT_NE(cq_buf, nullptr);
+	ASSERT_EQ(efa_test_xpu_install_cq_state(resource.cq, xpu_ctx, cq_buf),
+		  0);
+
+	ASSERT_NO_FATAL_FAILURE(enable_ep());
+	expect_qp_wqs_query(true);
+	ASSERT_EQ(fi_ep_export_xpu(resource.ep, 0, &xpu_ep), 0);
+	dev_ep = device_ep(xpu_ep);
+
+	ASSERT_NE(dev_ep->sq.done, nullptr);
+	ASSERT_NE(dev_ep->rq.done, nullptr);
+	EXPECT_NE(dev_ep->rq.done, dev_ep->sq.done);
+	EXPECT_EQ(*dev_ep->sq.done, 0u);
+	EXPECT_EQ(*dev_ep->rq.done, 0u);
+	EXPECT_EQ(dev_ep->sq.depth, XPU_TEST_SQ_ENTRIES);
+	EXPECT_EQ(efa_test_xpu_cq_publishers(resource.cq), 0);
+	/*
+	 * The device struct, a cursor per queue, the receive context table and
+	 * its slot counts, all device memory, and the CQ's QP map, which the
+	 * endpoint's row goes into although the CQ is not exported yet.
+	 */
+	EXPECT_EQ(g_xpu.alloc_calls, 6u);
+	EXPECT_NE(dev_ep->rq.ctx, nullptr);
+	EXPECT_NE(dev_ep->rq.slot_done, nullptr);
+	EXPECT_EQ(efa_test_xpu_qp_ctx(resource.ep, true), nullptr);
+}
+
+/*
+ * An endpoint exported before its CQ is in the CQ's QP map once the CQ is
+ * exported: the QP's row points at the cursors and the context tables the
+ * endpoint export placed for the device.
+ */
+TEST_F(EfaXpuExportTest, cq_export_maps_the_exported_endpoints_bound_to_it)
+{
+	struct fid_xpu_ep xpu_ep = {};
+	struct fid_xpu_cq xpu_cq = {};
+	struct efa_xpu_ep *dev_ep;
+	struct efa_xpu_cq *dev_cq;
+	const struct efa_xpu_cq_qp *row = nullptr;
+	void *cq_buf;
+	int live = 0;
+
+	cq_buf = xpu_test_device_alloc(XPU_TEST_CQ_ENTRIES *
+				       XPU_TEST_CQ_ENTRY_SIZE);
+	ASSERT_NE(cq_buf, nullptr);
+	ASSERT_EQ(efa_test_xpu_install_cq_state(resource.cq, xpu_ctx, cq_buf),
+		  0);
+
+	ASSERT_NO_FATAL_FAILURE(enable_ep());
+	expect_qp_wqs_query(true);
+	ASSERT_EQ(fi_ep_export_xpu(resource.ep, 0, &xpu_ep), 0);
+	dev_ep = device_ep(xpu_ep);
+
+	EFA_EXPECT_CALL(mock_efa, efadv_query_cq)
+		.WillOnce(Invoke([](struct ibv_cq *cq,
+				    struct efadv_cq_attr *attr, uint32_t inlen) {
+			return efa_test_xpu_fill_cq_attr(attr,
+							 XPU_TEST_CQ_ENTRIES,
+							 XPU_TEST_CQ_ENTRY_SIZE,
+							 nullptr);
+		}));
+	ASSERT_EQ(fi_cq_export_xpu(resource.cq, 0, &xpu_cq), 0);
+	dev_cq = (struct efa_xpu_cq *) (uintptr_t) xpu_cq.fid.prov_ctx;
+	ASSERT_NE(dev_cq->qp_map, nullptr);
+
+	for (uint32_t i = 0; i <= dev_cq->qp_map_mask; i++) {
+		if (dev_cq->qp_map[i].state == EFA_XPU_CQ_QP_LIVE) {
+			row = &dev_cq->qp_map[i];
+			live++;
+		}
+	}
+	ASSERT_EQ(live, 1);
+	EXPECT_EQ(row - dev_cq->qp_map,
+		  (ptrdiff_t) (row->qpn & dev_cq->qp_map_mask));
+	EXPECT_EQ(row->sq_done, dev_ep->sq.done);
+	EXPECT_EQ(row->rq_done, dev_ep->rq.done);
+	EXPECT_EQ((const void *) row->rq_ctx, (const void *) dev_ep->rq.ctx);
+	EXPECT_EQ((const void *) row->rq_slot_done,
+		  (const void *) dev_ep->rq.slot_done);
+	EXPECT_EQ(row->rq_mask, dev_ep->rq.queue_mask);
+	/* 64-bit request IDs: the send queue carries its contexts itself. */
+	EXPECT_EQ(row->sq_ctx, nullptr);
+}
+
+/*
  * EFA creates every QP with a send and a receive queue, so a QP missing either
  * is refused before anything is allocated or mapped.
  */
@@ -823,6 +929,171 @@ TEST_F(EfaXpuExportTest, endpoint2_rejects_unsupported_flags)
 			       NULL),
 		  -FI_EBADFLAGS);
 	EXPECT_EQ(ep, nullptr);
+}
+
+/* The row of the only live QP in an exported CQ's map, or NULL. */
+static const struct efa_xpu_cq_qp *xpu_test_only_row(struct efa_xpu_cq *dev_cq,
+						    int *live)
+{
+	const struct efa_xpu_cq_qp *row = nullptr;
+
+	*live = 0;
+	for (uint32_t i = 0; i <= dev_cq->qp_map_mask; i++) {
+		if (dev_cq->qp_map[i].state == EFA_XPU_CQ_QP_LIVE) {
+			row = &dev_cq->qp_map[i];
+			(*live)++;
+		}
+	}
+	return row;
+}
+
+/*
+ * The map is live, so the order of the exports does not matter: an endpoint
+ * exported after its CQ is in the map the CQ already published, and a second
+ * export of the CQ returns the same handle without rebuilding anything.
+ */
+TEST_F(EfaXpuExportTest, an_endpoint_exported_after_its_cq_is_in_the_map)
+{
+	struct fid_xpu_ep xpu_ep = {};
+	struct fid_xpu_cq xpu_cq = {}, again = {};
+	struct efa_xpu_ep *dev_ep;
+	struct efa_xpu_cq *dev_cq;
+	const struct efa_xpu_cq_qp *row;
+	void *cq_buf;
+	unsigned allocs;
+	int live;
+
+	cq_buf = xpu_test_device_alloc(XPU_TEST_CQ_ENTRIES *
+				       XPU_TEST_CQ_ENTRY_SIZE);
+	ASSERT_NE(cq_buf, nullptr);
+	ASSERT_EQ(efa_test_xpu_install_cq_state(resource.cq, xpu_ctx, cq_buf),
+		  0);
+
+	MockEfa::set(&mock_efa);
+	EFA_EXPECT_CALL(mock_efa, efadv_query_cq)
+		.WillOnce(Invoke([](struct ibv_cq *cq,
+				    struct efadv_cq_attr *attr, uint32_t inlen) {
+			return efa_test_xpu_fill_cq_attr(attr,
+							 XPU_TEST_CQ_ENTRIES,
+							 XPU_TEST_CQ_ENTRY_SIZE,
+							 nullptr);
+		}));
+	ASSERT_EQ(fi_cq_export_xpu(resource.cq, 0, &xpu_cq), 0);
+	dev_cq = (struct efa_xpu_cq *) (uintptr_t) xpu_cq.fid.prov_ctx;
+	ASSERT_NE(dev_cq->qp_map, nullptr);
+	xpu_test_only_row(dev_cq, &live);
+	EXPECT_EQ(live, 0);
+
+	ASSERT_NO_FATAL_FAILURE(enable_ep());
+	expect_qp_wqs_query(true);
+	ASSERT_EQ(fi_ep_export_xpu(resource.ep, 0, &xpu_ep), 0);
+	dev_ep = device_ep(xpu_ep);
+
+	row = xpu_test_only_row(dev_cq, &live);
+	ASSERT_EQ(live, 1);
+	EXPECT_EQ(row->sq_done, dev_ep->sq.done);
+	EXPECT_EQ(row->rq_done, dev_ep->rq.done);
+	EXPECT_EQ((const void *) row->rq_ctx, (const void *) dev_ep->rq.ctx);
+
+	/* The strict mock fails the test if the CQ is queried again. */
+	allocs = g_xpu.alloc_calls;
+	ASSERT_EQ(fi_cq_export_xpu(resource.cq, 0, &again), 0);
+	EXPECT_EQ(again.fid.prov_ctx, xpu_cq.fid.prov_ctx);
+	EXPECT_EQ(g_xpu.alloc_calls, allocs);
+}
+
+/*
+ * Closing an endpoint takes its row out of the map, and leaves the memory the
+ * row pointed at to the CQ, since a kernel that found the row before it was
+ * cleared may still be advancing through it.
+ */
+TEST_F(EfaXpuExportTest, closing_an_endpoint_clears_its_row_and_keeps_its_memory)
+{
+	struct fid_xpu_ep xpu_ep = {};
+	struct fid_xpu_cq xpu_cq = {};
+	struct efa_xpu_cq *dev_cq;
+	void *cq_buf;
+	unsigned frees;
+	int live;
+
+	cq_buf = xpu_test_device_alloc(XPU_TEST_CQ_ENTRIES *
+				       XPU_TEST_CQ_ENTRY_SIZE);
+	ASSERT_NE(cq_buf, nullptr);
+	ASSERT_EQ(efa_test_xpu_install_cq_state(resource.cq, xpu_ctx, cq_buf),
+		  0);
+
+	ASSERT_NO_FATAL_FAILURE(enable_ep());
+	expect_qp_wqs_query(true);
+	ASSERT_EQ(fi_ep_export_xpu(resource.ep, 0, &xpu_ep), 0);
+
+	EFA_EXPECT_CALL(mock_efa, efadv_query_cq)
+		.WillOnce(Invoke([](struct ibv_cq *cq,
+				    struct efadv_cq_attr *attr, uint32_t inlen) {
+			return efa_test_xpu_fill_cq_attr(attr,
+							 XPU_TEST_CQ_ENTRIES,
+							 XPU_TEST_CQ_ENTRY_SIZE,
+							 nullptr);
+		}));
+	ASSERT_EQ(fi_cq_export_xpu(resource.cq, 0, &xpu_cq), 0);
+	dev_cq = (struct efa_xpu_cq *) (uintptr_t) xpu_cq.fid.prov_ctx;
+	xpu_test_only_row(dev_cq, &live);
+	ASSERT_EQ(live, 1);
+
+	frees = g_xpu.free_calls;
+	EXPECT_EQ(fi_close(&resource.ep->fid), 0);
+	resource.ep = nullptr;
+
+	xpu_test_only_row(dev_cq, &live);
+	EXPECT_EQ(live, 0);
+	/*
+	 * The device struct is freed; a cursor per queue and the receive
+	 * context table and its slot counts are the CQ's now.
+	 */
+	EXPECT_EQ(g_xpu.free_calls, frees + 1);
+	EXPECT_EQ(efa_test_xpu_cq_retired(resource.cq), 4u);
+}
+
+TEST_F(EfaXpuExportTest, cq_export_publishes_ring_geometry)
+{
+	struct fid_xpu_cq xpu_cq = {};
+	struct efa_xpu_cq *dev_cq;
+	void *cq_buf;
+
+	cq_buf = xpu_test_device_alloc(XPU_TEST_CQ_ENTRIES *
+				       XPU_TEST_CQ_ENTRY_SIZE);
+	ASSERT_NE(cq_buf, nullptr);
+	ASSERT_EQ(efa_test_xpu_install_cq_state(resource.cq, xpu_ctx, cq_buf),
+		  0);
+
+	MockEfa::set(&mock_efa);
+	EFA_EXPECT_CALL(mock_efa, efadv_query_cq)
+		.WillOnce(Invoke([](struct ibv_cq *cq,
+				    struct efadv_cq_attr *attr, uint32_t inlen) {
+			return efa_test_xpu_fill_cq_attr(attr,
+							 XPU_TEST_CQ_ENTRIES,
+							 XPU_TEST_CQ_ENTRY_SIZE,
+							 nullptr);
+		}));
+
+	ASSERT_EQ(fi_cq_export_xpu(resource.cq, 0, &xpu_cq), 0);
+
+	EXPECT_EQ(xpu_cq.fid.fclass, (uint32_t) FI_CLASS_CQ);
+	EXPECT_EQ(xpu_cq.fid.prov_id, (uint32_t) FI_XPU_PROV_EFA);
+	ASSERT_NE(xpu_cq.fid.prov_ctx, 0u);
+
+	dev_cq = (struct efa_xpu_cq *) (uintptr_t) xpu_cq.fid.prov_ctx;
+	EXPECT_EQ(dev_cq->version, fi_version());
+	EXPECT_TRUE(efa_xpu_cq_compat(dev_cq));
+
+	/* The kernel polls the ring the CQ was opened with, not the one the
+	 * query reports, which is the host mapping. */
+	EXPECT_EQ(dev_cq->buf, cq_buf);
+	EXPECT_EQ(dev_cq->entry_size, XPU_TEST_CQ_ENTRY_SIZE);
+	EXPECT_EQ(dev_cq->queue_mask, XPU_TEST_CQ_ENTRIES - 1);
+	EXPECT_EQ(dev_cq->queue_size_shift, (uint32_t) XPU_TEST_CQ_SHIFT);
+	EXPECT_EQ(dev_cq->cc, 0u);
+	/* Completions start in phase 1, so an untouched ring reads as empty. */
+	EXPECT_EQ(dev_cq->init_phase, 1);
 }
 
 TEST_F(EfaXpuExportTest, xpu_cq_open_without_context_returns_einval)
@@ -993,10 +1264,13 @@ INSTANTIATE_TEST_SUITE_P(
 class EfaXpuDeviceTest : public Test
 {
 	protected:
-	struct efa_xpu_ep dev_ep = {};
 	struct fid_xpu_ep ep_handle = {};
+	struct fid_xpu_cq cq_handle = {};
+	struct efa_xpu_ep dev_ep = {};
+	struct efa_xpu_cq dev_cq = {};
 	std::vector<uint8_t> sq_ring;
 	std::vector<uint8_t> rq_ring;
+	std::vector<uint8_t> cq_ring;
 	uint32_t sq_db = 0;
 	uint32_t sq_done_cnt = 0;
 	uint32_t rq_done_cnt = 0;
@@ -1004,11 +1278,20 @@ class EfaXpuDeviceTest : public Test
 	uint8_t data_buf[64] = {};
 	struct efa_xpu_desc desc = {};
 	struct efa_xpu_peer peer = {};
+	/*
+	 * The CQ's QP map, as fi_cq_export_xpu() builds it, with a row for
+	 * QP 0, the QP number the completions here carry unless a test sets
+	 * one. The row has no context tables and no cursors, so the reads take
+	 * the context from the request ID and advance nothing; the tests of the
+	 * tables and cursors build maps of their own.
+	 */
+	std::vector<struct efa_xpu_cq_qp> default_map;
 
 	void SetUp() override
 	{
 		sq_ring.assign(XPU_TEST_SQ_ENTRIES * XPU_TEST_SQ_ENTRY_SIZE, 0);
 		rq_ring.assign(XPU_TEST_RQ_ENTRIES * XPU_TEST_RQ_ENTRY_SIZE, 0);
+		cq_ring.assign(XPU_TEST_CQ_ENTRIES * XPU_TEST_CQ_ENTRY_SIZE, 0);
 
 		dev_ep.version = fi_version();
 		dev_ep.sq.queue_mask = XPU_TEST_SQ_ENTRIES - 1;
@@ -1036,6 +1319,23 @@ class EfaXpuDeviceTest : public Test
 		g_bcast_log.clear();
 		g_bcast_next = 0;
 		g_bcast_hook = nullptr;
+		dev_cq.version = fi_version();
+		dev_cq.queue_mask = XPU_TEST_CQ_ENTRIES - 1;
+		dev_cq.queue_size_shift = XPU_TEST_CQ_SHIFT;
+		dev_cq.entry_size = XPU_TEST_CQ_ENTRY_SIZE;
+		dev_cq.init_phase = 1;
+		dev_cq.buf = cq_ring.data();
+		/*
+		 * The widest format, so one fixture can check every field a
+		 * completion carries; the narrower formats are set per test.
+		 */
+		dev_cq.format = FI_CQ_FORMAT_DATA;
+		dev_cq.user_entry_size = sizeof(struct fi_cq_data_entry);
+		default_map.assign(XPU_TEST_QP_MAP_ROWS, {});
+		default_map[0].state = EFA_XPU_CQ_QP_LIVE;
+		dev_cq.qp_map = default_map.data();
+		dev_cq.qp_map_mask = XPU_TEST_QP_MAP_ROWS - 1;
+		cq_handle.fid.prov_ctx = (uint64_t) (uintptr_t) &dev_cq;
 	}
 
 	void TearDown() override
@@ -1064,6 +1364,62 @@ class EfaXpuDeviceTest : public Test
 						sizeof(struct efa_io_rx_desc),
 		       sizeof(rqe));
 		return rqe;
+	}
+
+	void write_cqe(uint32_t slot, int phase)
+	{
+		cq_ring[(slot & dev_cq.queue_mask) * dev_cq.entry_size + 3] =
+			phase ? EFA_IO_CDESC_COMMON_PHASE_MASK : 0;
+	}
+
+	uint8_t *cqe_at(uint32_t slot)
+	{
+		return cq_ring.data() +
+		       (slot & dev_cq.queue_mask) * dev_cq.entry_size;
+	}
+
+	static uint8_t cqe_flags(int phase, enum efa_io_queue_type q_type,
+				 enum efa_io_send_op_type op_type)
+	{
+		return (uint8_t) ((phase ? EFA_IO_CDESC_COMMON_PHASE_MASK : 0) |
+				  (q_type << 1) | (op_type << 4));
+	}
+
+	/* A send-queue completion carrying a 64-bit request ID. */
+	void write_tx_cqe(uint32_t slot, int phase,
+			  enum efa_io_send_op_type op_type, uint64_t req_id,
+			  uint8_t status = 0)
+	{
+		struct efa_io_tx_cdesc tx = {};
+
+		tx.common.req_id = (uint16_t) req_id;
+		tx.common.status = status;
+		tx.common.flags = cqe_flags(phase, EFA_IO_SEND_QUEUE, op_type);
+		tx.req_id_ex.w[0] = (uint16_t) (req_id >> 16);
+		tx.req_id_ex.w[1] = (uint16_t) (req_id >> 32);
+		tx.req_id_ex.w[2] = (uint16_t) (req_id >> 48);
+		memcpy(cqe_at(slot), &tx, sizeof(tx));
+	}
+
+	void write_rx_cqe(uint32_t slot, int phase,
+			  enum efa_io_send_op_type op_type, uint16_t req_id,
+			  uint32_t length, uint32_t imm = 0,
+			  bool unsolicited = false)
+	{
+		struct efa_io_rx_cdesc_ex rx = {};
+
+		rx.base.common.req_id = req_id;
+		rx.base.common.flags =
+			cqe_flags(phase, EFA_IO_RECV_QUEUE, op_type);
+		if (imm)
+			rx.base.common.flags |= EFA_IO_CDESC_COMMON_HAS_IMM_MASK;
+		if (unsolicited)
+			rx.base.common.flags |=
+				EFA_IO_CDESC_COMMON_UNSOLICITED_MASK;
+		rx.base.length = (uint16_t) length;
+		rx.base.imm = imm;
+		rx.u.rdma_write.length_hi = (uint16_t) (length >> 16);
+		memcpy(cqe_at(slot), &rx, sizeof(rx));
 	}
 
 	/* Put the SQ where it stands after one full pass over the ring. */
