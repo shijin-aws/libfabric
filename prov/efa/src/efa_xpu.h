@@ -111,6 +111,12 @@ struct efa_xpu_ep_state {
 	void *ctx_table[EFA_XPU_WQ_CNT];
 };
 
+/* Per-CQ XPU state */
+struct efa_xpu_cq_state {
+	struct fid_xpu_ctx *xpu_ctx;
+	void *cq_buf_dev;
+};
+
 /*
  * An XPU context: the accelerator the application named, and the memory
  * callbacks it supplied, for the objects of one efa-direct domain.
@@ -157,11 +163,13 @@ void efa_xpu_put_fd(struct efa_xpu_ctx *xctx, int fd);
  * device buffers the NIC writes completions and counters into.
  */
 struct efa_xpu_ep_state *efa_xpu_ep_state_create(struct fid_xpu_ctx *ctx);
+struct efa_xpu_cq_state *efa_xpu_cq_state_create(struct fid_xpu_ctx *ctx);
 void efa_xpu_ep_state_destroy(struct efa_xpu_ep_state *state);
 void efa_xpu_ep_detach(struct efa_base_ep *base_ep);
 void efa_xpu_ep_update_wq_credit(struct efa_xpu_ep_state *state, int wq_idx,
 				 uint32_t slot, struct slist *flush);
 void efa_xpu_ep_publish_done(struct efa_xpu_ep_state *state, int wq_idx);
+void efa_xpu_cq_state_destroy(struct efa_xpu_cq_state *state);
 
 /**
  * @brief The EFA XPU context @ctx names, if it is one of @domain's.

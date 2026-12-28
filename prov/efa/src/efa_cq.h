@@ -7,6 +7,9 @@
 #include "efa.h"
 
 #include "efa_data_path_direct_structs.h"
+
+struct efa_xpu_cq_state;
+
 enum ibv_cq_ex_type {
 	IBV_CQ,
 	EFADV_CQ
@@ -48,9 +51,13 @@ struct efa_ibv_cq_poll_list_entry {
 
 /*
  * XPU state of a CQ, kept together in one struct at the end of efa_cq, away
- * from the lines a host read uses, so that more XPU CQ state can join it.
+ * from the lines a host read uses: the device ring of a CQ opened with
+ * FI_XPU, and the XPU endpoint queues a host read publishes WQ credit for.
  */
 struct efa_cq_xpu {
+	/* The device-resident ring; NULL for a host-read CQ. */
+	struct efa_xpu_cq_state *state;
+	enum fi_cq_format format;
 	/* Queues publishing through the CQ. Changed under ep_list_lock. */
 	int publishers;
 };
@@ -74,7 +81,7 @@ struct efa_cq {
 	ofi_atomic32_t			nevents;
 	enum fi_wait_obj		wait_obj;
 	enum fi_cq_wait_cond	wait_cond;
-	/* XPU queues publishing done cursors through this CQ */
+	/* XPU state; xpu.state is set at open for an FI_XPU CQ */
 	struct efa_cq_xpu		xpu;
 };
 
@@ -297,6 +304,13 @@ int efa_cq_open(struct fid_domain *domain_fid, struct fi_cq_attr *attr,
 		struct fid_cq **cq_fid, void *context);
 
 void efa_cq_progress(struct util_cq *cq);
+
+/*
+ * Progress and poll of a CQ whose ring is device memory (cq_open_ext, or
+ * FI_XPU): the host must not touch the ring, so both do nothing.
+ */
+void efa_cq_ext_progress_no_op(struct util_cq *cq);
+int efa_cq_ext_no_poll_ibv_cq(ssize_t cqe_to_process, struct efa_ibv_cq *ibv_cq);
 int efa_cq_close(fid_t fid);
 
 const char *efa_cq_strerror(struct fid_cq *cq_fid, int prov_errno,

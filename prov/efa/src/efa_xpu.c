@@ -320,6 +320,19 @@ struct efa_xpu_ep_state *efa_xpu_ep_state_create(struct fid_xpu_ctx *ctx)
 	return state;
 }
 
+struct efa_xpu_cq_state *efa_xpu_cq_state_create(struct fid_xpu_ctx *ctx)
+{
+	struct efa_xpu_cq_state *state;
+
+	state = calloc(1, sizeof(*state));
+	if (!state)
+		return NULL;
+
+	state->xpu_ctx = ctx;
+	ofi_atomic_inc32(&container_of(ctx, struct efa_xpu_ctx, ctx)->ref);
+	return state;
+}
+
 void efa_xpu_ep_state_destroy(struct efa_xpu_ep_state *state)
 {
 	struct efa_xpu_ctx *xctx;
@@ -569,6 +582,15 @@ static int efa_xpu_ep_wq_credit_setup(struct efa_xpu_ctx *xctx,
 
 	/* Never NULL: an enabled endpoint is bound to at least one CQ. */
 	efa_base_ep_get_qp_cqs(base_ep, &cq[EFA_XPU_SQ], &cq[EFA_XPU_RQ]);
+	/* A queue on a CQ opened with FI_XPU is read on the device: not yet. */
+	for (i = 0; i < EFA_XPU_WQ_CNT; i++) {
+		if (cq[i]->xpu.state) {
+			EFA_WARN(FI_LOG_EP_CTRL,
+				 "XPU endpoint queue %d reports to a CQ read "
+				 "on the device, which is not supported\n", i);
+			return -FI_EOPNOTSUPP;
+		}
+	}
 	/*
 	 * Use the advertised depths (what the QP was created with and what
 	 * applications size CQs from), not the possibly larger rings, or a
@@ -695,6 +717,23 @@ void efa_xpu_ep_detach(struct efa_base_ep *base_ep)
 	}
 
 	efa_xpu_ep_state_destroy(state);
+}
+
+void efa_xpu_cq_state_destroy(struct efa_xpu_cq_state *state)
+{
+	struct efa_xpu_ctx *xctx;
+
+	if (!state)
+		return;
+
+	xctx = container_of(state->xpu_ctx, struct efa_xpu_ctx, ctx);
+
+	if (state->cq_buf_dev)
+		efa_xpu_free(xctx, state->cq_buf_dev);
+
+
+	ofi_atomic_dec32(&xctx->ref);
+	free(state);
 }
 
 /* ----------------------------------------------------------------
@@ -982,11 +1021,31 @@ int efa_ep_export_xpu(struct fid_ep *ep, uint64_t flags,
 	return -FI_ENOSYS;
 }
 
+int efa_xpu_alloc(struct efa_xpu_ctx *xctx, uint64_t size,
+		  uint64_t alignment, uint64_t flags,
+		  void **addr, int *fd, uint64_t *offset)
+{
+	return -FI_ENOSYS;
+}
+
+void efa_xpu_free(struct efa_xpu_ctx *xctx, void *addr)
+{
+}
+
+void efa_xpu_put_fd(struct efa_xpu_ctx *xctx, int fd)
+{
+}
+
 /*
  * An XPU context can never be created, so no object can ever hold XPU state:
  * the creates always fail and the destroys always get NULL.
  */
 struct efa_xpu_ep_state *efa_xpu_ep_state_create(struct fid_xpu_ctx *ctx)
+{
+	return NULL;
+}
+
+struct efa_xpu_cq_state *efa_xpu_cq_state_create(struct fid_xpu_ctx *ctx)
 {
 	return NULL;
 }
@@ -1006,6 +1065,10 @@ void efa_xpu_ep_update_wq_credit(struct efa_xpu_ep_state *state, int wq_idx,
 }
 
 void efa_xpu_ep_publish_done(struct efa_xpu_ep_state *state, int wq_idx)
+{
+}
+
+void efa_xpu_cq_state_destroy(struct efa_xpu_cq_state *state)
 {
 }
 

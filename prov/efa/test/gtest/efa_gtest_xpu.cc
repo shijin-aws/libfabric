@@ -22,6 +22,8 @@ static uint32_t efa_test_bcast(struct efa_xpu_group *g, uint32_t val);
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <fcntl.h>
+#include <unistd.h>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -89,6 +91,8 @@ struct XpuHostOps {
 	std::map<void *, void *> shifted;
 	int alloc_error = 0;
 	int import_error = 0;
+	/* fd alloc hands back, for a dmabuf the NIC must then refuse. */
+	int alloc_fd = -1;
 	/* Bytes to offset what alloc returns by, to break the alignment asked
 	 * for. */
 	size_t misalign = 0;
@@ -110,6 +114,7 @@ struct XpuHostOps {
 		free_all();
 		alloc_error = 0;
 		import_error = 0;
+		alloc_fd = -1;
 		misalign = 0;
 		alloc_calls = 0;
 		import_calls = 0;
@@ -152,7 +157,7 @@ int xpu_test_alloc(uint64_t device, uint64_t size, uint64_t alignment,
 		*addr = buf;
 	}
 	if (fd)
-		*fd = -1;
+		*fd = g_xpu.alloc_fd;
 	if (offset)
 		*offset = 0;
 	return 0;
@@ -818,6 +823,58 @@ TEST_F(EfaXpuExportTest, endpoint2_rejects_unsupported_flags)
 			       NULL),
 		  -FI_EBADFLAGS);
 	EXPECT_EQ(ep, nullptr);
+}
+
+TEST_F(EfaXpuExportTest, xpu_cq_open_without_context_returns_einval)
+{
+	struct fi_cq_attr attr = {};
+	struct fid_cq *cq = nullptr;
+
+	attr.format = FI_CQ_FORMAT_DATA;
+	attr.flags = FI_XPU;
+	EXPECT_EQ(fi_cq_open(resource.domain, &attr, &cq, NULL), -FI_EINVAL);
+	EXPECT_EQ(cq, nullptr);
+	EXPECT_EQ(g_xpu.alloc_calls, 0u);
+}
+
+/*
+ * An FI_XPU CQ's ring comes from the context's allocator. However the open
+ * fails, the ring and the context reference are given back, so the context
+ * can close once the endpoint has.
+ */
+TEST_F(EfaXpuExportTest, xpu_cq_open_failures_release_the_ring)
+{
+	struct fi_cq_attr attr = {};
+	struct fid_cq *cq = nullptr;
+	int fd;
+
+	attr.format = FI_CQ_FORMAT_DATA;
+	attr.flags = FI_XPU;
+	attr.xpu_ctx = xpu_ctx;
+
+	g_xpu.alloc_error = -FI_ENOMEM;
+	EXPECT_EQ(fi_cq_open(resource.domain, &attr, &cq, NULL), -FI_ENOMEM);
+	g_xpu.alloc_error = 0;
+
+	/* Memory without the dmabuf fd the NIC needs. */
+	EXPECT_EQ(fi_cq_open(resource.domain, &attr, &cq, NULL), -FI_EINVAL);
+
+	/* An fd the NIC refuses: it is not a dmabuf. */
+	fd = open("/dev/null", O_RDONLY);
+	ASSERT_GE(fd, 0);
+	g_xpu.alloc_fd = fd;
+	EXPECT_NE(fi_cq_open(resource.domain, &attr, &cq, NULL), 0);
+	g_xpu.alloc_fd = -1;
+	close(fd);
+
+	EXPECT_EQ(cq, nullptr);
+	EXPECT_EQ(g_xpu.alloc_calls, 3u);
+	EXPECT_TRUE(g_xpu.live.empty());
+
+	ASSERT_EQ(fi_close(&resource.ep->fid), 0);
+	resource.ep = nullptr;
+	EXPECT_EQ(fi_close(&xpu_ctx->fid), 0);
+	xpu_ctx = nullptr;
 }
 
 /*

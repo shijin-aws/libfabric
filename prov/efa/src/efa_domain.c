@@ -492,17 +492,6 @@ static struct fi_ops_cq efa_cq_ext_ops = {
 	.strerror = efa_cq_strerror,
 };
 
-static void efa_cq_ext_progress_no_op(struct util_cq *cq)
-{
-	return;
-}
-
-// Avoid flushing cq when it is created with external memory
-static int efa_cq_ext_no_poll_ibv_cq(ssize_t cqe_to_process, struct efa_ibv_cq *ibv_cq)
-{
-	return ENOENT;
-}
-
 /**
  * @brief Create a completion queue with external memory provided via dmabuf.
  *
