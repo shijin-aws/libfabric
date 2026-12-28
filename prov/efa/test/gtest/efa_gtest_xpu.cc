@@ -2570,7 +2570,7 @@ TEST_F(EfaXpuDeviceTest, a_completion_claimed_before_its_row_clears_keeps_its_co
 	write_tx_cqe(0, 1, EFA_IO_SEND, gen | 3u);
 	((struct efa_io_cdesc_common *) cqe_at(0))->qp_num = qpn;
 
-	ASSERT_EQ(efa_xpu_cq_claim_run(&dev_cq, 1, &copy, &base, &head_failed),
+	ASSERT_EQ(efa_xpu_cq_claim_run(&dev_cq, 1, &copy, &base, &head_failed, FI_XPU_SHARE_SAFE),
 		  1u);
 	map[qpn].state = EFA_XPU_CQ_QP_EMPTY;
 

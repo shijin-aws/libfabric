@@ -1357,8 +1357,8 @@ efa_xpu_wqe_send(struct efa_io_tx_wqe_128 *wqe, struct efa_xpu_peer *peer,
 }
 
 /*
- * Device-side data transfer operations. EFA does not use the sharing mode
- * yet: every call is safe for FI_XPU_SHARE_SAFE.
+ * Device-side data transfer operations. The sharing mode only narrows how
+ * posters on the queue are ordered (efa_xpu_cursor_cas()).
  */
 FI_XPU_FUNC int
 fi_xpu_write_efa(void *ep, const void *buf, size_t len, void *desc,
@@ -1997,7 +1997,7 @@ efa_xpu_cq_fetch_lanes(const struct efa_xpu_cq *c, uint32_t pos,
 FI_XPU_FUNC uint32_t
 efa_xpu_cq_claim_run(struct efa_xpu_cq *c, uint32_t want,
 		     struct efa_io_rx_cdesc_ex *run, uint32_t *base,
-		     int *head_failed)
+		     int *head_failed, int sharing_mode)
 {
 	for (;;) {
 		uint32_t cc = EFA_XPU_LOAD(&c->cc), seen = want, n, k;
@@ -2054,14 +2054,14 @@ efa_xpu_cq_claim_run(struct efa_xpu_cq *c, uint32_t want,
 		 * consumed.
 		 */
 		if (!n && stale) {
-			EFA_XPU_ATOMIC_CAS(&c->cc, cc, cc + 1);
+			efa_xpu_cursor_cas(&c->cc, cc, cc + 1, sharing_mode);
 			continue;
 		}
 		if (!n) {
 			*head_failed = failed;
 			return 0;
 		}
-		if (EFA_XPU_ATOMIC_CAS(&c->cc, cc, cc + n) == cc) {
+		if (efa_xpu_cursor_cas(&c->cc, cc, cc + n, sharing_mode) == cc) {
 			*base = cc;
 			*head_failed = 0;
 			return n;
@@ -2144,7 +2144,8 @@ efa_xpu_cq_take_run(struct efa_xpu_cq *c,
  * or -FI_EAGAIN if there is none.
  */
 FI_XPU_FUNC int
-efa_xpu_cq_poll(struct efa_xpu_cq *c, void *buf, uint32_t count)
+efa_xpu_cq_poll(struct efa_xpu_cq *c, void *buf, uint32_t count,
+		int sharing_mode)
 {
 	struct efa_io_rx_cdesc_ex run[EFA_XPU_CQ_RUN];
 	uint32_t got = 0;
@@ -2155,7 +2156,8 @@ efa_xpu_cq_poll(struct efa_xpu_cq *c, void *buf, uint32_t count)
 		uint32_t base = 0, n;
 		int head_failed = 0;
 
-		n = efa_xpu_cq_claim_run(c, want, run, &base, &head_failed);
+		n = efa_xpu_cq_claim_run(c, want, run, &base, &head_failed,
+					 sharing_mode);
 		if (!n) {
 			if (got)
 				break;
@@ -2184,7 +2186,7 @@ efa_xpu_cq_poll(struct efa_xpu_cq *c, void *buf, uint32_t count)
  */
 FI_XPU_FUNC int
 efa_xpu_cq_poll_group(struct efa_xpu_cq *c, struct efa_xpu_group *g,
-		      void *buf, uint32_t count)
+		      void *buf, uint32_t count, int sharing_mode)
 {
 	uint32_t size = (uint32_t) g->size, rank = (uint32_t) g->rank;
 
@@ -2231,7 +2233,8 @@ efa_xpu_cq_poll_group(struct efa_xpu_cq *c, struct efa_xpu_group *g,
 		 */
 		if (!n && stale) {
 			if (g->leader)
-				EFA_XPU_ATOMIC_CAS(&c->cc, cc, cc + 1);
+				efa_xpu_cursor_cas(&c->cc, cc, cc + 1,
+						   sharing_mode);
 			efa_xpu_group_sync(g);
 			continue;
 		}
@@ -2239,7 +2242,8 @@ efa_xpu_cq_poll_group(struct efa_xpu_cq *c, struct efa_xpu_group *g,
 			return failed ? -FI_EAVAIL : -FI_EAGAIN;
 
 		if (g->leader)
-			won = EFA_XPU_ATOMIC_CAS(&c->cc, cc, cc + n) == cc;
+			won = efa_xpu_cursor_cas(&c->cc, cc, cc + n,
+						 sharing_mode) == cc;
 		if (!efa_xpu_group_bcast_u32(g, (uint32_t) won))
 			continue;	/* another reader moved the cursor */
 
@@ -2337,7 +2341,8 @@ efa_xpu_cq_err_data(struct fi_cq_err_entry *e, void *err_data,
  * there is no completion.
  */
 FI_XPU_FUNC int
-efa_xpu_cq_take_err(struct efa_xpu_cq *c, struct fi_cq_err_entry *e)
+efa_xpu_cq_take_err(struct efa_xpu_cq *c, struct fi_cq_err_entry *e,
+		    int sharing_mode)
 {
 	/* What the caller passed in, before the entry is cleared. */
 	void *err_data = e->err_data;
@@ -2354,12 +2359,12 @@ efa_xpu_cq_take_err(struct efa_xpu_cq *c, struct fi_cq_err_entry *e)
 		if (!efa_xpu_cq_ready(c, cc))
 			return -FI_EAGAIN;
 		if (efa_xpu_cq_stale(c, cc)) {
-			EFA_XPU_ATOMIC_CAS(&c->cc, cc, cc + 1);
+			efa_xpu_cursor_cas(&c->cc, cc, cc + 1, sharing_mode);
 			continue;
 		}
 		if (efa_xpu_cq_status(c, cc) == EFA_XPU_COMP_STATUS_OK)
 			return -FI_EAGAIN;
-		if (EFA_XPU_ATOMIC_CAS(&c->cc, cc, cc + 1) != cc)
+		if (efa_xpu_cursor_cas(&c->cc, cc, cc + 1, sharing_mode) != cc)
 			continue;	/* another reader moved the cursor */
 
 		efa_xpu_cq_fetch(c, cc, &copy);
@@ -2410,7 +2415,7 @@ fi_xpu_cq_read_efa(void *cq, void *buf, size_t count, int scope,
 			return -FI_EAGAIN;
 		return efa_xpu_cq_poll_group(c, &g, buf, count > INT32_MAX ?
 					     (uint32_t) INT32_MAX :
-					     (uint32_t) count);
+					     (uint32_t) count, sharing_mode);
 	}
 
 	if (g.leader) {
@@ -2423,7 +2428,7 @@ fi_xpu_cq_read_efa(void *cq, void *buf, size_t count, int scope,
 		else
 			ret = efa_xpu_cq_poll(c, buf, count > INT32_MAX ?
 					      (uint32_t) INT32_MAX :
-					      (uint32_t) count);
+					      (uint32_t) count, sharing_mode);
 	}
 	efa_xpu_group_sync(&g);
 
@@ -2452,7 +2457,8 @@ fi_xpu_cq_readerr_efa(void *cq, void *buf, uint64_t flags, int scope,
 		else if (!buf)
 			ret = -FI_EINVAL;
 		else
-			ret = efa_xpu_cq_take_err(c, (struct fi_cq_err_entry *) buf);
+			ret = efa_xpu_cq_take_err(c, (struct fi_cq_err_entry *) buf,
+						  sharing_mode);
 	}
 	efa_xpu_group_sync(&g);
 
