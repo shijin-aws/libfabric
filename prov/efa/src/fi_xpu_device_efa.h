@@ -24,6 +24,7 @@
 #include <string.h>
 #include <rdma/fi_xpu.h>
 #include <rdma/fi_eq.h>
+#include "fi_efa_errno.h"
 #include "fi_efa_io_defs.h"
 #include "fi_ext_efa.h"
 
@@ -47,6 +48,14 @@
 #endif
 
 #ifdef FI_XPU_HAVE_EFA
+
+/* Unroll the next loop in a GPU compile, so its loads issue together. */
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define EFA_XPU_UNROLL _Pragma("unroll")
+#else
+#define EFA_XPU_UNROLL
+#endif
+
 /*
  * Device intrinsics. There is one set of these macros for CUDA, one for HIP and
  * one for host builds, so the code below is written once.
@@ -246,6 +255,55 @@ struct efa_xpu_ep {
 	uint32_t		pad0;
 	struct efa_xpu_wq	sq;
 	struct efa_xpu_wq	rq;
+};
+
+/*
+ * CQ concurrency: a read claims the completions it takes by advancing cc with
+ * a compare and swap, and only the thread that advanced it reports them, so
+ * overlapping reads from any thread, group, block or kernel take disjoint
+ * runs.
+ */
+/*
+ * Per-QP state a device CQ read needs: the done cursors it advances for each
+ * queue and, where used, the context tables. A completion names its QP only
+ * by number, so qp_map is indexed by the QPN's low bits and the row's qpn is
+ * checked. It has as many rows as the provider's QP table (max_qp rounded up
+ * to a power of two), so no two live QPs share a row. A row is added when an
+ * endpoint reporting to the CQ is exported (before or after the CQ) and
+ * removed when it closes; state is stored last on add and first on removal,
+ * so a read sees a row whole or not at all.
+ */
+enum {
+	EFA_XPU_CQ_QP_EMPTY,
+	EFA_XPU_CQ_QP_LIVE,
+};
+
+struct efa_xpu_cq_qp {
+	uint32_t		qpn;
+	uint32_t		state;		/* EFA_XPU_CQ_QP_* */
+	uint32_t		*sq_done;	/* SQ's done cursor, or NULL */
+	uint32_t		*rq_done;	/* RQ's done cursor, or NULL */
+	const uint64_t		*sq_ctx;	/* or NULL: 64-bit request IDs */
+	const uint64_t		*rq_ctx;
+	uint32_t		*sq_slot_done;	/* slot_done, with sq_ctx */
+	uint32_t		*rq_slot_done;	/* slot_done, with rq_ctx */
+	uint32_t		sq_mask;
+	uint32_t		rq_mask;
+};
+
+struct efa_xpu_cq {
+	uint32_t		version;	/* FI_VERSION() of the exporter */
+	uint32_t		pad0;
+	uint32_t		cc;
+	int32_t			init_phase;
+	uint32_t		queue_mask;
+	uint32_t		queue_size_shift;
+	uint32_t		entry_size;	/* NIC completion size */
+	uint32_t		format;		/* enum fi_cq_format */
+	uint8_t			*buf;
+	uint32_t		user_entry_size;/* one entry in that format */
+	uint32_t		qp_map_mask;	/* qp_map rows - 1 */
+	struct efa_xpu_cq_qp	*qp_map;
 };
 
 /*
@@ -551,12 +609,26 @@ efa_xpu_ep_resolve(void *ep)
 	return (struct efa_xpu_ep *)(uintptr_t)fid->prov_ctx;
 }
 
+FI_XPU_FUNC struct efa_xpu_cq *
+efa_xpu_cq_resolve(void *cq)
+{
+	struct fid_xpu *fid = (struct fid_xpu *)cq;
+
+	return (struct efa_xpu_cq *)(uintptr_t)fid->prov_ctx;
+}
+
 #define EFA_XPU_VERSION_MIN	FI_VERSION(2, 7)
 
 FI_XPU_FUNC int
 efa_xpu_ep_compat(struct efa_xpu_ep *ep)
 {
 	return FI_VERSION_GE(ep->version, EFA_XPU_VERSION_MIN);
+}
+
+FI_XPU_FUNC int
+efa_xpu_cq_compat(struct efa_xpu_cq *cq)
+{
+	return FI_VERSION_GE(cq->version, EFA_XPU_VERSION_MIN);
 }
 
 FI_XPU_FUNC void
@@ -1285,8 +1357,8 @@ efa_xpu_wqe_send(struct efa_io_tx_wqe_128 *wqe, struct efa_xpu_peer *peer,
 }
 
 /*
- * Device-side data transfer operations. EFA does not use the sharing mode
- * yet: every call is safe for FI_XPU_SHARE_SAFE.
+ * Device-side data transfer operations. The sharing mode only narrows how
+ * posters on the queue are ordered (efa_xpu_cursor_cas()).
  */
 FI_XPU_FUNC int
 fi_xpu_write_efa(void *ep, const void *buf, size_t len, void *desc,
@@ -1407,6 +1479,1015 @@ fi_xpu_recv_efa(void *ep, void *buf, size_t len, void *desc,
 	return efa_xpu_group_leave(&g, ret);
 }
 #include "fi_xpu_device_efa_wr.h"
+
+/*
+ * CQ operations
+ */
+
+/*
+ * EFA's success status. The status codes live in the provider's private
+ * efa_errno.h; this is the base of that enumeration, fixed by the NIC
+ * interface.
+ */
+#define EFA_XPU_COMP_STATUS_OK	0
+
+/**
+ * Read a field out of a completion's flags byte. The shift is derived from
+ * @mask so efa_io_defs.h owns the offsets; callers pass constant masks, so
+ * the loop folds away.
+ */
+FI_XPU_FUNC uint32_t
+efa_xpu_field_get(uint32_t mask, uint32_t reg)
+{
+	uint32_t shift = 0;
+
+	while (mask && !(mask & 1u)) {
+		mask >>= 1;
+		shift++;
+	}
+
+	return (reg >> shift) & mask;
+}
+
+/**
+ * The libfabric completion flags for a NIC completion. A send queue
+ * completion describes the local operation; a receive queue one describes
+ * what arrived, including a remote RDMA write.
+ */
+FI_XPU_FUNC uint64_t
+efa_xpu_cqe_flags(uint8_t cqe_flags)
+{
+	uint32_t q_type = efa_xpu_field_get(EFA_IO_CDESC_COMMON_Q_TYPE_MASK,
+					    cqe_flags);
+	uint32_t op_type = efa_xpu_field_get(EFA_IO_CDESC_COMMON_OP_TYPE_MASK,
+					     cqe_flags);
+	uint64_t flags = 0;
+
+	if (q_type == EFA_IO_SEND_QUEUE) {
+		switch (op_type) {
+		case EFA_IO_RDMA_WRITE:
+			flags = FI_RMA | FI_WRITE;
+			break;
+		case EFA_IO_RDMA_READ:
+			flags = FI_RMA | FI_READ;
+			break;
+		default:
+			flags = FI_MSG | FI_SEND;
+			break;
+		}
+	} else {
+		switch (op_type) {
+		case EFA_IO_RDMA_WRITE:
+			flags = FI_RMA | FI_REMOTE_WRITE;
+			break;
+		default:
+			flags = FI_MSG | FI_RECV;
+			break;
+		}
+		if (cqe_flags & EFA_IO_CDESC_COMMON_HAS_IMM_MASK)
+			flags |= FI_REMOTE_CQ_DATA;
+	}
+
+	return flags;
+}
+
+/**
+ * The CQ map row for @qpn, or NULL if none: a QP not bound to the CQ, or bound
+ * after the CQ was exported. See struct efa_xpu_cq_qp.
+ */
+FI_XPU_FUNC const struct efa_xpu_cq_qp *
+efa_xpu_cq_find_qp(struct efa_xpu_cq *c, uint32_t qpn)
+{
+	const struct efa_xpu_cq_qp *row;
+
+	if (!c->qp_map)
+		return NULL;
+
+	row = &c->qp_map[qpn & c->qp_map_mask];
+	/*
+	 * The host stored the rest of the row before its state, so read the
+	 * state first and the rest only after it. On sm_70 and later that is
+	 * one PTX acquire load at system scope (the host is the writer): no
+	 * later load of this thread may be done before it, which orders the
+	 * row's fields without the full system fence used elsewhere. CUDA C
+	 * has no acquire load short of libcu++ (cuda::atomic_ref), so it is
+	 * written in asm.
+	 */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+	{
+		uint32_t state;
+
+		asm volatile("ld.acquire.sys.u32 %0, [%1];"
+			     : "=r"(state) : "l"(&row->state) : "memory");
+		if (state != EFA_XPU_CQ_QP_LIVE)
+			return NULL;
+	}
+#else
+	if (EFA_XPU_LOAD(&row->state) != EFA_XPU_CQ_QP_LIVE)
+		return NULL;
+	EFA_XPU_FENCE_SYSTEM();
+#endif
+	if (row->qpn != qpn)
+		return NULL;
+	return row;
+}
+
+/** The number of bytes a receive queue completion transferred. */
+FI_XPU_FUNC uint64_t
+efa_xpu_cqe_len(struct efa_xpu_cq *c, const struct efa_io_rx_cdesc *rx)
+{
+	uint32_t op_type = efa_xpu_field_get(EFA_IO_CDESC_COMMON_OP_TYPE_MASK,
+					     rx->common.flags);
+	uint64_t len = rx->length;
+
+	/*
+	 * An RDMA write length can exceed 16 bits; the high 16 bits are in the
+	 * extended completion, present only if the ring's entries hold it.
+	 */
+	if (op_type == EFA_IO_RDMA_WRITE &&
+	    c->entry_size >= sizeof(struct efa_io_rx_cdesc_ex)) {
+		const struct efa_io_rx_cdesc_ex *ex =
+			(const struct efa_io_rx_cdesc_ex *) rx;
+
+		len |= (uint64_t) ex->u.rdma_write.length_hi << 16;
+	}
+
+	return len;
+}
+
+/**
+ * Fill one entry of the caller's buffer from a NIC completion, in the
+ * CQ's format, so fi_xpu_cq_read() returns what fi_cq_read() would.
+ */
+/** The operation context of a completion; see efa_xpu_cq_fill(). */
+FI_XPU_FUNC void *
+efa_xpu_cq_ctx(const struct efa_xpu_cq_qp *qp,
+	       const struct efa_io_cdesc_common *cqe)
+{
+	uint32_t q_type = efa_xpu_field_get(EFA_IO_CDESC_COMMON_Q_TYPE_MASK,
+					    cqe->flags);
+
+	/*
+	 * The context is the request ID itself, or the context table entry at
+	 * the slot the request ID names.
+	 */
+	if (q_type == EFA_IO_SEND_QUEUE) {
+		const struct efa_io_tx_cdesc *tx =
+			(const struct efa_io_tx_cdesc *) cqe;
+
+		if (qp && qp->sq_ctx)
+			return (void *) (uintptr_t)
+				qp->sq_ctx[cqe->req_id & qp->sq_mask];
+		return (void *) (uintptr_t)
+			((uint64_t) tx->common.req_id |
+			 ((uint64_t) tx->req_id_ex.w[0] << 16) |
+			 ((uint64_t) tx->req_id_ex.w[1] << 32) |
+			 ((uint64_t) tx->req_id_ex.w[2] << 48));
+	}
+
+	/* An unsolicited completion has no descriptor behind it at all. */
+	if (cqe->flags & EFA_IO_CDESC_COMMON_UNSOLICITED_MASK)
+		return NULL;
+	if (qp && qp->rq_ctx)
+		return (void *) (uintptr_t)
+			qp->rq_ctx[cqe->req_id & qp->rq_mask];
+	return (void *) (uintptr_t) cqe->req_id;
+}
+
+/**
+ * efa_xpu_cq_fill() with the context already looked up. The three formats
+ * are prefixes of one another, so each field the format has is stored
+ * directly: a copy of a format-dependent length would be a byte loop on a
+ * device.
+ */
+FI_XPU_FUNC void
+efa_xpu_cq_fill_ctx(struct efa_xpu_cq *c, const struct efa_io_cdesc_common *cqe,
+		    void *ctx, void *entry)
+{
+	struct fi_cq_data_entry *e = (struct fi_cq_data_entry *) entry;
+	uint64_t flags, len = 0, data = 0;
+
+	e->op_context = ctx;
+	if (c->format == FI_CQ_FORMAT_CONTEXT)
+		return;
+
+	flags = efa_xpu_cqe_flags(cqe->flags);
+	if (efa_xpu_field_get(EFA_IO_CDESC_COMMON_Q_TYPE_MASK, cqe->flags) !=
+	    EFA_IO_SEND_QUEUE) {
+		const struct efa_io_rx_cdesc *rx =
+			(const struct efa_io_rx_cdesc *) cqe;
+
+		len = efa_xpu_cqe_len(c, rx);
+		if (flags & FI_REMOTE_CQ_DATA)
+			/* The host's htobe32(): undo efa_xpu_set_imm()'s swap. */
+			data = efa_xpu_bswap32(rx->imm);
+	}
+	e->flags = flags;
+	e->len = len;
+	if (c->format == FI_CQ_FORMAT_MSG)
+		return;
+	e->buf = NULL;
+	e->data = data;
+}
+
+/**
+ * Fill one entry of the caller's buffer from a NIC completion, in the
+ * CQ's format, so fi_xpu_cq_read() returns what fi_cq_read() would.
+ */
+FI_XPU_FUNC void
+efa_xpu_cq_fill(struct efa_xpu_cq *c, const struct efa_xpu_cq_qp *qp,
+		const struct efa_io_cdesc_common *cqe, void *entry)
+{
+	efa_xpu_cq_fill_ctx(c, cqe, efa_xpu_cq_ctx(qp, cqe), entry);
+}
+
+/**
+ * Find what a consumed completion releases: its queue's done cursor, which
+ * bounds posts (see efa_xpu_wq_room()), and, with a context table, the slot
+ * it frees (see efa_xpu_wq_slot_free()). An unsolicited completion took no
+ * receive and frees nothing.
+ *
+ * Release only after the completion's context has been read out, so a poster
+ * let go by the counts cannot overwrite it first.
+ */
+FI_XPU_FUNC void
+efa_xpu_cq_release_targets(const struct efa_xpu_cq_qp *qp,
+			   const struct efa_io_cdesc_common *cqe,
+			   uint32_t **cursor, uint32_t **slot)
+{
+	uint32_t q_type = efa_xpu_field_get(EFA_IO_CDESC_COMMON_Q_TYPE_MASK,
+					    cqe->flags);
+
+	*cursor = NULL;
+	*slot = NULL;
+	if (!qp)
+		return;
+
+	if (q_type == EFA_IO_SEND_QUEUE) {
+		*cursor = qp->sq_done;
+		if (qp->sq_slot_done)
+			*slot = &qp->sq_slot_done[cqe->req_id & qp->sq_mask];
+	} else if (!(cqe->flags & EFA_IO_CDESC_COMMON_UNSOLICITED_MASK)) {
+		*cursor = qp->rq_done;
+		if (qp->rq_slot_done)
+			*slot = &qp->rq_slot_done[cqe->req_id & qp->rq_mask];
+	}
+}
+
+FI_XPU_FUNC void
+efa_xpu_cq_release(const struct efa_xpu_cq_qp *qp,
+		   const struct efa_io_cdesc_common *cqe)
+{
+	uint32_t *cursor, *slot;
+
+	efa_xpu_cq_release_targets(qp, cqe, &cursor, &slot);
+	if (!cursor && !slot)
+		return;
+
+	EFA_XPU_FENCE_DEVICE();
+	if (slot)
+		EFA_XPU_ATOMIC_ADD(slot, 1u);
+	if (cursor)
+		EFA_XPU_ATOMIC_ADD(cursor, 1u);
+}
+
+/**
+ * Like efa_xpu_cq_release(), but converged lanes releasing into one queue add
+ * to its done cursor once between them. Every converged lane must call this.
+ *
+ * Per-slot counts stay per lane, each after its own fence, since that count
+ * lets a poster overwrite the slot's context. The done cursor only bounds how
+ * far posts run ahead, so one lane may add it for the others.
+ */
+FI_XPU_FUNC void
+efa_xpu_cq_release_combined(const struct efa_xpu_cq_qp *qp,
+			    const struct efa_io_cdesc_common *cqe)
+{
+	uint32_t *cursor, *slot;
+
+	efa_xpu_cq_release_targets(qp, cqe, &cursor, &slot);
+	EFA_XPU_FENCE_DEVICE();
+	if (slot)
+		EFA_XPU_ATOMIC_ADD(slot, 1u);
+#ifdef EFA_XPU_DEVICE_COMPILE
+	{
+		unsigned long long same = efa_xpu_subgroup_match(
+			(unsigned long long) EFA_XPU_SUBGROUP_MASK(),
+			(uint64_t) (uintptr_t) cursor);
+
+		if (cursor && EFA_XPU_SUBGROUP_LANE() ==
+			      (unsigned int) EFA_XPU_SUBGROUP_LEADER_LANE(same))
+			EFA_XPU_ATOMIC_ADD(cursor,
+					   (uint32_t) EFA_XPU_SUBGROUP_POPC(same));
+	}
+#else
+	if (cursor)
+		EFA_XPU_ATOMIC_ADD(cursor, 1u);
+#endif
+}
+
+/** The completion at position @pos of the ring. */
+FI_XPU_FUNC const struct efa_io_cdesc_common *
+efa_xpu_cq_at(const struct efa_xpu_cq *c, uint32_t pos)
+{
+	return (const struct efa_io_cdesc_common *)
+		(c->buf + (pos & c->queue_mask) * c->entry_size);
+}
+
+/**
+ * Whether the NIC has written the completion at @pos on the ring pass @pos
+ * names; the expected phase bit follows from @pos.
+ */
+FI_XPU_FUNC int
+efa_xpu_cq_written(const struct efa_xpu_cq *c, uint32_t pos)
+{
+	const volatile uint8_t *flags = (const volatile uint8_t *)
+		efa_xpu_cq_at(c, pos) +
+		offsetof(struct efa_io_cdesc_common, flags);
+	uint32_t expected = ((uint32_t) c->init_phase ^
+			     (pos >> c->queue_size_shift)) & 1;
+
+	return (*flags & EFA_IO_CDESC_COMMON_PHASE_MASK) == expected;
+}
+
+/**
+ * Order the reads that follow after the phase bits of the @n completions from
+ * @pos, which the caller saw written, so none of them returns what a wrapped
+ * ring held on the previous pass. It orders against the NIC's DMA, so it is at
+ * system scope. A system fence would also wait for this thread's last
+ * doorbell, a PCIe write no fence may have flushed yet (about 1 us on p5en);
+ * acquire loads of the phase bits order only what follows them.
+ */
+FI_XPU_FUNC void
+efa_xpu_cq_acquire(const struct efa_xpu_cq *c, uint32_t pos, uint32_t n)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+	uint32_t k;
+
+	for (k = 0; k < n; k++) {
+		const uint8_t *flags = (const uint8_t *)
+			efa_xpu_cq_at(c, pos + k) +
+			offsetof(struct efa_io_cdesc_common, flags);
+
+		asm volatile("{ .reg .u16 v; ld.acquire.sys.u8 v, [%0]; }"
+			     : : "l"(flags) : "memory");
+	}
+#else
+	(void)c;
+	(void)pos;
+	(void)n;
+	EFA_XPU_FENCE_SYSTEM();
+#endif
+}
+
+/** efa_xpu_cq_written(), followed when true by efa_xpu_cq_acquire(). */
+FI_XPU_FUNC int
+efa_xpu_cq_ready(const struct efa_xpu_cq *c, uint32_t pos)
+{
+	if (!efa_xpu_cq_written(c, pos))
+		return 0;
+
+	efa_xpu_cq_acquire(c, pos, 1);
+	return 1;
+}
+
+/**
+ * Copy the completion at @pos out of the ring with volatile loads: the NIC
+ * writes the ring by DMA, so an ordinary load may return a line cached on an
+ * earlier pass. The copy also keeps the ring read only once.
+ */
+FI_XPU_FUNC void
+efa_xpu_cq_fetch(const struct efa_xpu_cq *c, uint32_t pos,
+		 struct efa_io_rx_cdesc_ex *out)
+{
+	const volatile uint32_t *src = (const volatile uint32_t *)
+		efa_xpu_cq_at(c, pos);
+	uint32_t size = c->entry_size < (uint32_t) sizeof(*out) ?
+			c->entry_size : (uint32_t) sizeof(*out);
+	uint32_t words = size / (uint32_t) sizeof(uint32_t);
+
+#if defined(__CUDA_ARCH__)
+	/*
+	 * An aligned 32-byte entry: two PTX 16-byte volatile loads, the second
+	 * issued before the first returns, so the entry costs one round trip
+	 * to memory instead of eight. CUDA C cannot express this: a volatile
+	 * uint4 cannot be copied as a whole, and its four fields are read as
+	 * four separate loads.
+	 */
+	if (size == 32 && !((uintptr_t) src & 15)) {
+		uint32_t w[8];
+
+		asm volatile("ld.volatile.v4.u32 {%0, %1, %2, %3}, [%8];\n\t"
+			     "ld.volatile.v4.u32 {%4, %5, %6, %7}, [%9];"
+			     : "=r"(w[0]), "=r"(w[1]), "=r"(w[2]), "=r"(w[3]),
+			       "=r"(w[4]), "=r"(w[5]), "=r"(w[6]), "=r"(w[7])
+			     : "l"(src), "l"(src + 4));
+		memcpy(out, w, sizeof(w));
+		return;
+	}
+#endif
+	for (uint32_t i = 0; i < words; i++) {
+		uint32_t w = src[i];
+
+		memcpy((uint8_t *) out + i * sizeof(w), &w, sizeof(w));
+	}
+}
+
+/**
+ * The status of the completion at @pos, which the caller has seen ready. A
+ * volatile load, as the NIC writes the ring by DMA.
+ */
+FI_XPU_FUNC uint32_t
+efa_xpu_cq_status(const struct efa_xpu_cq *c, uint32_t pos)
+{
+	const volatile uint8_t *st = (const volatile uint8_t *)
+		efa_xpu_cq_at(c, pos) +
+		offsetof(struct efa_io_cdesc_common, status);
+
+	return *st;
+}
+
+/**
+ * Whether to drop the completion at @pos, as the host does (see
+ * efa_data_path_direct_start_poll()): its QP has no row in the map. A
+ * destroyed QP's number can be reused while its completions are still in the
+ * ring; the row's qpn compare (efa_xpu_cq_find_qp()) catches that, as the QP
+ * number carries a generation on every device that runs FI_XPU.
+ */
+FI_XPU_FUNC int
+efa_xpu_cq_stale(const struct efa_xpu_cq *c, uint32_t pos)
+{
+	const volatile struct efa_io_cdesc_common *cqe =
+		(const volatile struct efa_io_cdesc_common *)
+			efa_xpu_cq_at(c, pos);
+
+	return !efa_xpu_cq_find_qp((struct efa_xpu_cq *) c, cqe->qp_num);
+}
+
+/**
+ * The row of a claimed completion, looked up once for its fill and release.
+ * The claim found the row live, but the host may have cleared it since: the
+ * memory it names stays allocated until the CQ closes, so the row is still
+ * used while its QP number matches the completion's. No fence:
+ * the claim's look-ahead, in this thread, already ordered the row's loads.
+ */
+FI_XPU_FUNC const struct efa_xpu_cq_qp *
+efa_xpu_cq_claimed_qp(struct efa_xpu_cq *c,
+		      const struct efa_io_cdesc_common *cqe)
+{
+	const struct efa_xpu_cq_qp *row;
+
+	if (!c->qp_map)
+		return NULL;
+	row = &c->qp_map[cqe->qp_num & c->qp_map_mask];
+	if (row->qpn != cqe->qp_num)
+		return NULL;
+	return row;
+}
+
+
+/**
+ * Read up to @count successful completions into @buf: claim a run, then
+ * fetch, translate and release each one.
+ *
+ * Returns the number read, -FI_EAVAIL if the completion at the cursor failed,
+ * or -FI_EAGAIN if there is none.
+ */
+/* Completions one thread claims and reads out at once. */
+#define EFA_XPU_CQ_RUN 16
+/* Completions whose ring loads are in flight together. */
+#define EFA_XPU_CQ_LANES 4
+
+/**
+ * Copy up to EFA_XPU_CQ_LANES completions from @pos into @out, all loads
+ * issued before any is used: each is a round trip to memory the NIC writes.
+ */
+FI_XPU_FUNC void
+efa_xpu_cq_fetch_lanes(const struct efa_xpu_cq *c, uint32_t pos,
+		       struct efa_io_rx_cdesc_ex *out, uint32_t m)
+{
+#if defined(__CUDA_ARCH__)
+	/*
+	 * The 16-byte volatile loads of efa_xpu_cq_fetch(), for @m entries at
+	 * once: all 2 * @m loads are issued before any result is used, so the
+	 * entries cost one round trip together.
+	 */
+	if (c->entry_size == 32 && !((uintptr_t) c->buf & 15)) {
+		uint32_t w[EFA_XPU_CQ_LANES][8];
+
+		EFA_XPU_UNROLL
+		for (uint32_t k = 0; k < EFA_XPU_CQ_LANES; k++) {
+			const volatile uint32_t *src =
+				(const volatile uint32_t *)
+					efa_xpu_cq_at(c, pos + k);
+
+			if (k < m)
+				asm volatile(
+				"ld.volatile.v4.u32 {%0, %1, %2, %3}, [%8];\n\t"
+				"ld.volatile.v4.u32 {%4, %5, %6, %7}, [%9];"
+				: "=r"(w[k][0]), "=r"(w[k][1]), "=r"(w[k][2]),
+				  "=r"(w[k][3]), "=r"(w[k][4]), "=r"(w[k][5]),
+				  "=r"(w[k][6]), "=r"(w[k][7])
+				: "l"(src), "l"(src + 4));
+		}
+		EFA_XPU_UNROLL
+		for (uint32_t k = 0; k < EFA_XPU_CQ_LANES; k++)
+			if (k < m)
+				memcpy(&out[k], w[k], sizeof(w[k]));
+		return;
+	}
+#endif
+	for (uint32_t k = 0; k < m && k < EFA_XPU_CQ_LANES; k++)
+		efa_xpu_cq_fetch(c, pos + k, &out[k]);
+}
+
+/**
+ * Claim the run of successful completions from the consumer cursor, at most
+ * @want (up to EFA_XPU_CQ_RUN), as efa-dp-direct's batch read does: look ahead
+ * without consuming, then move the cursor past the run with one compare and
+ * swap. A failed completion ends the run and stays at the head until
+ * fi_xpu_cq_readerr() claims it, so no overlapping read drops or skips it.
+ *
+ * The look-ahead reads the run out into @run as it goes: the phase bits of the
+ * whole window at once, an acquire of those it saw written, then the entries
+ * a few at a time, and the run is checked from the copies, so the ring is read
+ * once. A reader that loses the compare and swap drops its copies and looks
+ * again. The NIC does not rewrite a slot until the ring wraps, which a CQ
+ * sized for its queues never does.
+ *
+ * Returns the run length with its first position in @base, or 0 with
+ * @head_failed set if the read stopped at a failure. Both come from the one
+ * look-ahead, never from a second look the NIC could change.
+ */
+FI_XPU_FUNC uint32_t
+efa_xpu_cq_claim_run(struct efa_xpu_cq *c, uint32_t want,
+		     struct efa_io_rx_cdesc_ex *run, uint32_t *base,
+		     int *head_failed, int sharing_mode)
+{
+	for (;;) {
+		uint32_t cc = EFA_XPU_LOAD(&c->cc), seen = want, n, k;
+		uint32_t last_qpn = ~0u;
+		const struct efa_xpu_cq_qp *row = NULL;
+		int failed = 0, stale = 0;
+		uint8_t ph[EFA_XPU_CQ_RUN];
+
+		EFA_XPU_UNROLL
+		for (k = 0; k < EFA_XPU_CQ_RUN; k++)
+			if (k < want)
+				ph[k] = *((const volatile uint8_t *)
+					  efa_xpu_cq_at(c, cc + k) +
+					  offsetof(struct efa_io_cdesc_common,
+						   flags));
+		EFA_XPU_UNROLL
+		for (k = 0; k < EFA_XPU_CQ_RUN; k++) {
+			uint32_t expected = ((uint32_t) c->init_phase ^
+					     ((cc + k) >> c->queue_size_shift)) & 1;
+
+			if (k < seen && (ph[k] & EFA_IO_CDESC_COMMON_PHASE_MASK) !=
+					expected)
+				seen = k;
+		}
+		if (!seen) {
+			*head_failed = 0;
+			return 0;
+		}
+		efa_xpu_cq_acquire(c, cc, seen);
+		for (k = 0; k < seen; k += EFA_XPU_CQ_LANES)
+			efa_xpu_cq_fetch_lanes(c, cc + k, run + k, seen - k);
+
+		for (n = 0; n < seen; n++) {
+			const struct efa_io_cdesc_common *h = &run[n].base.common;
+
+			/* A run is mostly one QP's: find its row once. */
+			if (h->qp_num != last_qpn) {
+				row = efa_xpu_cq_find_qp(c, h->qp_num);
+				last_qpn = h->qp_num;
+			}
+			if (!row) {
+				stale = 1;
+				break;
+			}
+			if (h->status != EFA_XPU_COMP_STATUS_OK) {
+				failed = 1;
+				break;
+			}
+		}
+
+		/*
+		 * A completion to drop ends the run, and at the head it is
+		 * consumed.
+		 */
+		if (!n && stale) {
+			efa_xpu_cursor_cas(&c->cc, cc, cc + 1, sharing_mode);
+			continue;
+		}
+		if (!n) {
+			*head_failed = failed;
+			return 0;
+		}
+		if (efa_xpu_cursor_cas(&c->cc, cc, cc + n, sharing_mode) == cc) {
+			*base = cc;
+			*head_failed = 0;
+			return n;
+		}
+	}
+}
+
+/**
+ * Translate and release a claimed run: the context loads of the whole run in
+ * flight together, then the entries, then one fence before every release, so
+ * a poster let go by a count never overwrites a context not yet read. A run
+ * of one queue adds to its done cursor once.
+ */
+FI_XPU_FUNC void
+efa_xpu_cq_take_run(struct efa_xpu_cq *c,
+		    const struct efa_io_rx_cdesc_ex *run, uint32_t n, void *buf)
+{
+	const struct efa_xpu_cq_qp *qp[EFA_XPU_CQ_RUN];
+	void *ctx[EFA_XPU_CQ_RUN];
+	uint32_t last_qpn = ~0u, k;
+	const struct efa_xpu_cq_qp *row = NULL;
+
+	/*
+	 * The claim found each row live, but the host may have cleared it
+	 * since; see efa_xpu_cq_claimed_qp().
+	 */
+	for (k = 0; k < n; k++) {
+		const struct efa_io_cdesc_common *cqe = &run[k].base.common;
+
+		qp[k] = NULL;
+		if (!c->qp_map)
+			continue;
+		if (cqe->qp_num != last_qpn) {
+			row = &c->qp_map[cqe->qp_num & c->qp_map_mask];
+			last_qpn = row->qpn == cqe->qp_num ? cqe->qp_num : ~0u;
+		}
+		if (last_qpn == cqe->qp_num)
+			qp[k] = row;
+	}
+	EFA_XPU_UNROLL
+	for (k = 0; k < EFA_XPU_CQ_RUN; k++)
+		if (k < n)
+			ctx[k] = efa_xpu_cq_ctx(qp[k], &run[k].base.common);
+	for (k = 0; k < n; k++)
+		efa_xpu_cq_fill_ctx(c, &run[k].base.common, ctx[k],
+				    (uint8_t *) buf +
+				    (size_t) k * c->user_entry_size);
+
+	EFA_XPU_FENCE_DEVICE();
+	for (k = 0; k < n; k++) {
+		uint32_t *cursor, *slot, add = 1;
+
+		efa_xpu_cq_release_targets(qp[k], &run[k].base.common,
+					   &cursor, &slot);
+		if (slot)
+			EFA_XPU_ATOMIC_ADD(slot, 1u);
+		if (!cursor)
+			continue;
+		while (k + 1 < n) {
+			uint32_t *nc, *ns;
+
+			efa_xpu_cq_release_targets(qp[k + 1],
+						   &run[k + 1].base.common,
+						   &nc, &ns);
+			if (nc != cursor)
+				break;
+			k++;
+			if (ns)
+				EFA_XPU_ATOMIC_ADD(ns, 1u);
+			add++;
+		}
+		EFA_XPU_ATOMIC_ADD(cursor, add);
+	}
+}
+
+/**
+ * Read up to @count successful completions into @buf, a run at a time.
+ *
+ * Returns the number read, -FI_EAVAIL if the completion at the cursor failed,
+ * or -FI_EAGAIN if there is none.
+ */
+FI_XPU_FUNC int
+efa_xpu_cq_poll(struct efa_xpu_cq *c, void *buf, uint32_t count,
+		int sharing_mode)
+{
+	struct efa_io_rx_cdesc_ex run[EFA_XPU_CQ_RUN];
+	uint32_t got = 0;
+
+	while (got < count) {
+		uint32_t want = count - got < EFA_XPU_CQ_RUN ?
+				count - got : EFA_XPU_CQ_RUN;
+		uint32_t base = 0, n;
+		int head_failed = 0;
+
+		n = efa_xpu_cq_claim_run(c, want, run, &base, &head_failed,
+					 sharing_mode);
+		if (!n) {
+			if (got)
+				break;
+			return head_failed ? -FI_EAVAIL : -FI_EAGAIN;
+		}
+		efa_xpu_cq_take_run(c, run, n, (uint8_t *) buf +
+				    (size_t) got * c->user_entry_size);
+		got += n;
+		if (n < want)
+			break;
+	}
+	return (int) got;
+}
+
+/**
+ * efa_xpu_cq_poll() divided across the group @g. The look-ahead checks a
+ * window of the group's size at a time, one entry per thread, and stops at
+ * the first entry that is not a successful completion; that same look decides
+ * whether the read stopped at a failure. Only the leader moves the cursor;
+ * then each thread reads out entries rank, rank + size, ... into the shared
+ * @buf.
+ *
+ * Every decision is the group's (broadcast by the leader or agreed by
+ * efa_xpu_group_first()), so the group stays together. Returns what
+ * efa_xpu_cq_poll() does, the same in every thread.
+ */
+FI_XPU_FUNC int
+efa_xpu_cq_poll_group(struct efa_xpu_cq *c, struct efa_xpu_group *g,
+		      void *buf, uint32_t count, int sharing_mode)
+{
+	uint32_t size = (uint32_t) g->size, rank = (uint32_t) g->rank;
+
+	for (;;) {
+		uint32_t cc = 0, n = 0, i;
+		int failed = 0, stale = 0, won = 0;
+
+		if (g->leader)
+			cc = EFA_XPU_LOAD(&c->cc);
+		cc = efa_xpu_group_bcast_u32(g, cc);
+
+		while (n < count) {
+			uint32_t want = count - n < size ? count - n : size;
+			int bad = 0, bad_failed = 0, bad_stale = 0;
+			uint32_t first;
+
+			if (rank < want) {
+				uint32_t pos = cc + n + rank;
+
+				if (!efa_xpu_cq_ready(c, pos))
+					bad = 1;
+				else if (efa_xpu_cq_stale(c, pos))
+					bad = bad_stale = 1;
+				else if (efa_xpu_cq_status(c, pos) !=
+					 EFA_XPU_COMP_STATUS_OK)
+					bad = bad_failed = 1;
+			}
+
+			first = efa_xpu_group_first(g, bad);
+			if (first < want) {
+				failed = efa_xpu_group_first(g, bad_failed) ==
+					 first;
+				stale = efa_xpu_group_first(g, bad_stale) ==
+					first;
+				n += first;
+				break;
+			}
+			n += want;
+		}
+
+		/*
+		 * A completion to drop ends the run, and at the head it is
+		 * consumed.
+		 */
+		if (!n && stale) {
+			if (g->leader)
+				efa_xpu_cursor_cas(&c->cc, cc, cc + 1,
+						   sharing_mode);
+			efa_xpu_group_sync(g);
+			continue;
+		}
+		if (!n)
+			return failed ? -FI_EAVAIL : -FI_EAGAIN;
+
+		if (g->leader)
+			won = efa_xpu_cursor_cas(&c->cc, cc, cc + n,
+						 sharing_mode) == cc;
+		if (!efa_xpu_group_bcast_u32(g, (uint32_t) won))
+			continue;	/* another reader moved the cursor */
+
+		for (i = rank; i < n; i += size) {
+			struct efa_io_rx_cdesc_ex copy;
+			const struct efa_io_cdesc_common *cqe =
+				(const struct efa_io_cdesc_common *) &copy;
+
+			const struct efa_xpu_cq_qp *qp;
+
+			efa_xpu_cq_fetch(c, cc + i, &copy);
+			qp = efa_xpu_cq_claimed_qp(c, cqe);
+			efa_xpu_cq_fill(c, qp, cqe, (uint8_t *) buf +
+					(size_t) i * c->user_entry_size);
+			efa_xpu_cq_release_combined(qp, cqe);
+		}
+
+		/* The buffer is complete for every thread once the group has
+		 * met: each thread wrote only its own entries. */
+		efa_xpu_group_sync(g);
+		return (int) n;
+	}
+}
+
+/**
+ * The efa_strerror() message for an EFA completion status, built from the
+ * same EFA_IO_COMP_STATUSES list (rdma/fi_efa_errno.h). The strings are
+ * device-readable constants, so fi_xpu_cq_readerr() can hand one out as
+ * provider-owned err_data.
+ */
+#define EFA_XPU_COMP_STATUS_CASE(code, suffix, ...) \
+	case code: return #__VA_ARGS__;
+
+FI_XPU_FUNC const char *
+efa_xpu_comp_strerror(uint32_t status)
+{
+	switch (status) {
+	EFA_IO_COMP_STATUSES(EFA_XPU_COMP_STATUS_CASE)
+	default:
+		return "Unknown error";
+	}
+}
+
+#undef EFA_XPU_COMP_STATUS_CASE
+
+/**
+ * Set @msg as @e's error data per fi_cq_readerr(3): with a caller buffer
+ * (@err_data_size non-zero), copy up to that many bytes, NUL included if it
+ * fits, and set err_data_size to the bytes copied; otherwise point err_data
+ * at the provider's constant string, valid while the kernel runs.
+ */
+FI_XPU_FUNC void
+efa_xpu_cq_err_data(struct fi_cq_err_entry *e, void *err_data,
+		    size_t err_data_size, const char *msg)
+{
+	size_t len = 0, i;
+	uint32_t s;
+
+	while (msg[len])
+		len++;
+	len++;	/* the NUL */
+
+	/*
+	 * An entry reused from an earlier read still points at a provider
+	 * string; treat it as asking for the provider's string again, not as a
+	 * caller buffer.
+	 */
+	for (s = 0; err_data && s < EFA_IO_COMP_STATUS_MAX; s++) {
+		if (err_data == (const void *) efa_xpu_comp_strerror(s)) {
+			err_data_size = 0;
+			break;
+		}
+	}
+	if (err_data == (const void *) efa_xpu_comp_strerror(UINT32_MAX))
+		err_data_size = 0;
+
+	if (err_data_size && err_data) {
+		if (len > err_data_size)
+			len = err_data_size;
+		for (i = 0; i < len; i++)
+			((char *) err_data)[i] = msg[i];
+		e->err_data = err_data;
+		e->err_data_size = len;
+	} else {
+		e->err_data = (void *) msg;
+		e->err_data_size = len;
+	}
+}
+
+/**
+ * Take the failed completion at the head of the queue. It is claimed with the
+ * same compare and swap a read uses, so exactly one racing reader takes it.
+ *
+ * Returns 1 with @e filled, or -FI_EAGAIN if the head is not a failure or
+ * there is no completion.
+ */
+FI_XPU_FUNC int
+efa_xpu_cq_take_err(struct efa_xpu_cq *c, struct fi_cq_err_entry *e,
+		    int sharing_mode)
+{
+	/* What the caller passed in, before the entry is cleared. */
+	void *err_data = e->err_data;
+	size_t err_data_size = e->err_data_size;
+
+	for (;;) {
+		uint32_t cc = EFA_XPU_LOAD(&c->cc);
+		struct efa_io_rx_cdesc_ex copy;
+		const struct efa_io_cdesc_common *cqe =
+			(const struct efa_io_cdesc_common *) &copy;
+		const struct efa_xpu_cq_qp *qp;
+		struct fi_cq_data_entry d;
+
+		if (!efa_xpu_cq_ready(c, cc))
+			return -FI_EAGAIN;
+		if (efa_xpu_cq_stale(c, cc)) {
+			efa_xpu_cursor_cas(&c->cc, cc, cc + 1, sharing_mode);
+			continue;
+		}
+		if (efa_xpu_cq_status(c, cc) == EFA_XPU_COMP_STATUS_OK)
+			return -FI_EAGAIN;
+		if (efa_xpu_cursor_cas(&c->cc, cc, cc + 1, sharing_mode) != cc)
+			continue;	/* another reader moved the cursor */
+
+		efa_xpu_cq_fetch(c, cc, &copy);
+		qp = efa_xpu_cq_claimed_qp(c, cqe);
+		efa_xpu_cq_fill(c, qp, cqe, &d);
+		memset(e, 0, sizeof(*e));
+		e->op_context = d.op_context;
+		e->flags = d.flags;
+		e->len = d.len;
+		e->prov_errno = (int) cqe->status;
+		e->err = FI_EIO;
+		efa_xpu_cq_err_data(e, err_data, err_data_size,
+				    efa_xpu_comp_strerror(cqe->status));
+		efa_xpu_cq_release(qp, cqe);
+		return 1;
+	}
+}
+
+
+FI_XPU_FUNC int64_t
+fi_xpu_cq_read_efa(void *cq, void *buf, size_t count, int scope,
+		   int sharing_mode)
+{
+	struct efa_xpu_group g;
+	int ret;
+
+	ret = efa_xpu_group_enter(&g, scope);
+	if (ret)
+		return ret;
+
+	/*
+	 * A read is one poll for its group, with the same arguments in every
+	 * thread. A group of more than one thread divides the poll
+	 * (efa_xpu_cq_poll_group()) and every thread returns the same result;
+	 * at work item scope each thread reads on its own, and overlapping
+	 * reads take disjoint completions (efa_xpu_cq_claim_run()). count is capped
+	 * at INT32_MAX because results pass between threads as an int. As on the
+	 * host, a NULL buf or zero count reads nothing: -FI_EAGAIN.
+	 */
+	if (g.size > 1) {
+		struct efa_xpu_cq *c = efa_xpu_cq_resolve(cq);
+
+		/* Every thread passed the same arguments, so every thread
+		 * reaches the same answer here without telling the others. */
+		if (!efa_xpu_cq_compat(c))
+			return -FI_EOPNOTSUPP;
+		if (!buf || !count)
+			return -FI_EAGAIN;
+		return efa_xpu_cq_poll_group(c, &g, buf, count > INT32_MAX ?
+					     (uint32_t) INT32_MAX :
+					     (uint32_t) count, sharing_mode);
+	}
+
+	if (g.leader) {
+		struct efa_xpu_cq *c = efa_xpu_cq_resolve(cq);
+
+		if (!efa_xpu_cq_compat(c))
+			ret = -FI_EOPNOTSUPP;
+		else if (!buf || !count)
+			ret = -FI_EAGAIN;
+		else
+			ret = efa_xpu_cq_poll(c, buf, count > INT32_MAX ?
+					      (uint32_t) INT32_MAX :
+					      (uint32_t) count, sharing_mode);
+	}
+	efa_xpu_group_sync(&g);
+
+	return efa_xpu_group_leave(&g, ret);
+}
+
+/** Read the failed completion at the head of the queue, as a read's group. */
+FI_XPU_FUNC int64_t
+fi_xpu_cq_readerr_efa(void *cq, void *buf, uint64_t flags, int scope,
+		      int sharing_mode)
+{
+	struct efa_xpu_group g;
+	int ret;
+
+	(void)flags;
+
+	ret = efa_xpu_group_enter(&g, scope);
+	if (ret)
+		return ret;
+
+	if (g.leader) {
+		struct efa_xpu_cq *c = efa_xpu_cq_resolve(cq);
+
+		if (!efa_xpu_cq_compat(c))
+			ret = -FI_EOPNOTSUPP;
+		else if (!buf)
+			ret = -FI_EINVAL;
+		else
+			ret = efa_xpu_cq_take_err(c, (struct fi_cq_err_entry *) buf,
+						  sharing_mode);
+	}
+	efa_xpu_group_sync(&g);
+
+	return efa_xpu_group_leave(&g, ret);
+}
 
 #endif /* FI_XPU_HAVE_EFA */
 
